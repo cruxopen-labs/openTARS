@@ -1,5 +1,5 @@
-"""Export Qwen3.5-0.8B, Qwen3-0.6B, Gemma 3 1B or Gemma 4 E2B (the checkpoint's config.json
-model_type picks it) for the KV260 board runtime (deploy/kv260/sw/tars_board.py).
+"""Export Qwen3.5-0.8B, Qwen3-0.6B, Gemma 3 1B, Gemma 4 E2B or VLX-Decide-1.0-2B (the checkpoint's
+config.json model_type picks it) for the KV260 board runtime (deploy/kv260/sw/tars_board.py).
 
     python3 tools/export_kv260.py --ckpt ~/models/Qwen3.5-0.8B [--T 256] [--out deploy/kv260/data]
     python3 tools/export_kv260.py --ckpt ~/models/Qwen3-0.6B --out deploy/kv260/data_qwen3
@@ -7,6 +7,8 @@ model_type picks it) for the KV260 board runtime (deploy/kv260/sw/tars_board.py)
     python3 tools/export_kv260.py --ckpt ~/models/gemma-4-E2B-it --out deploy/kv260/data_gemma4 # T <= 512 (its window)
     python3 tools/export_kv260.py --ckpt ~/models/gemma-4-E2B-it --wbits 4 --out deploy/kv260/data_gemma4_w4
     python3 tools/export_kv260.py --mtp --out deploy/kv260/data_mtp  # Qwen3.5 with its MTP head: speculative decoding
+    python3 tools/export_kv260.py --ckpt ~/models/VLX-Decide-1.0-2B --noncausal --T 128 \
+        --out deploy/kv260/data_vlx2b     # one noncausal pass per prompt, no LM head
     python3 tools/export_kv260.py --out deploy/kv260/data --check-only      # redo the golden check
     python3 tools/export_kv260.py --chunks-only    # add the prefill chunk queues to an export
 
@@ -23,6 +25,9 @@ Writes into --out:
                    operations on each row, the states the same)
   queues_s_*.bin   with --mtp: v2p0 / v2p1 verify two tokens at t on either DeltaNet state copy, m1 / m2
                    MTP rows with the draft head, mp1 / mp4 MTP rows of a prompt (no head), swap the state copy
+  queues_rec.bin   with --noncausal: per LA layer the DeltaNet recurrence table of one T-token prompt
+  queues_p.bin     with --noncausal: per prompt length P, the body (everything else) that the runtime
+                   splices the recurrence prefixes into
   manifest.json    addresses and sizes the runtime needs, the queue index, tokenizer settings
   tokenizer.json   (and the chat template's prefix / suffix in the manifest)
   expected.json    the golden model run through the same runtime (tars_board.Qwen on the Golden
@@ -72,6 +77,19 @@ def model_config(ckpt):
         diff = {k: (getattr(have, k, None), getattr(cfg, k)) for k in keys if getattr(have, k, None) != getattr(cfg, k)}
         if diff:
             raise ValueError(f"{ckpt}: not the Gemma 3 1B this export supports: {diff}")
+        return cfg
+    if mt == "vlx_decide":
+        cfg = Q.make_config(Q.CFG_2B, Q.LAYERS_08B, vocab=Q.VOCAB_08B)
+        have = json.loads((Path(ckpt) / "config.json").read_text()).get("text_config", {})
+        keys = ("hidden_size", "intermediate_size", "num_attention_heads", "num_key_value_heads", "head_dim",
+                "rms_norm_eps", "layer_types", "linear_conv_kernel_dim", "linear_key_head_dim",
+                "linear_value_head_dim", "linear_num_key_heads", "linear_num_value_heads",
+                "attn_output_gate", "tie_word_embeddings", "rope_parameters")
+        norm = lambda v: tuple(v) if isinstance(v, list) else v
+        diff = {k: (norm(have.get(k)), norm(getattr(cfg, k, None))) for k in keys
+                if norm(have.get(k)) != norm(getattr(cfg, k, None))}
+        if diff:
+            raise ValueError(f"{ckpt}: not the VLX-Decide-1.0-2B text backbone this export supports: {diff}")
         return cfg
     if mt in ("gemma4_text", "gemma4"):
         cfg = Q.make_config(Q.CFG_G4_E2B, Q.LAYERS_G4_E2B, vocab=Q.VOCAB_G4_E2B)
@@ -170,12 +188,18 @@ def export(args) -> None:
     if g4:
         ple_shape = _share_or_write_ple(args.ckpt, cfg, out, args.share_from)
         print(f"ple embedding {ple_shape} ({time.time() - t:.0f} s)", flush=True)
-    cap_bytes = (3 << 30) if g4 else DDR
-    keep_layers = not g4
-    scratch_bytes = (16 << 20) if g4 else (1 << 22)
-    low = L.QwenLowering(cfg, w, max_tokens=args.T, ddr_bytes=cap_bytes, head=True, queue_cap=16384,
+    nc = args.noncausal                                 # one noncausal pass over the whole prompt
+    cap_bytes = (3 << 30) if (g4 or nc) else DDR        # VLX-Decide-2B: ~1.4 GiB of int8 weights
+    keep_layers = not g4 and not nc
+    scratch_bytes = L.min_scratch_bytes(cfg, args.T, noncausal=True) if nc \
+        else ((16 << 20) if g4 else (1 << 22))
+    low = L.QwenLowering(cfg, w, max_tokens=args.T, ddr_bytes=cap_bytes, head=not nc,
+                         queue_cap=(nc and (6 * cfg.linear_num_value_heads
+                                            * sum(t == "linear_attention" for t in cfg.layer_types)
+                                            * args.T + 8192)) or 16384,
                          scratch_bytes=scratch_bytes, verify_rows=2 if args.mtp else 1, mtp=args.mtp,
-                         state_dtype=args.state_dtype, keep_layers=keep_layers, wbits=args.wbits)
+                         state_dtype=args.state_dtype, keep_layers=keep_layers, wbits=args.wbits,
+                         noncausal=nc)
     del w
     assert low.p.base == 0
     img = bytes(low.p.ddr[:low.end])
@@ -185,19 +209,20 @@ def export(args) -> None:
     (out / "image.bin").write_bytes(img + bytes(pad))
     print(f"image {len(img) / 2**20:.0f} MiB, mem_bytes {mem_bytes >> 20} MiB ({time.time() - t:.0f} s)", flush=True)
     index, off = [], 0
-    with open(out / "queues.bin", "wb") as f:
-        for t0 in range(args.T):
-            a = len(low.p.descs)
-            low.chunk(t0, 1)
-            b = len(low.p.descs)
-            assert b - a <= low.queue_cap
-            f.write(b"".join(low.p.descs[a:b]))
-            index.append([off, b - a])
-            off += 64 * (b - a)
-            del low.p.descs[a:b]
-    print(f"queues: {args.T} positions, {off / 2**20:.1f} MiB ({time.time() - t:.0f} s)", flush=True)
+    if not nc:
+        with open(out / "queues.bin", "wb") as f:
+            for t0 in range(args.T):
+                a = len(low.p.descs)
+                low.chunk(t0, 1)
+                b = len(low.p.descs)
+                assert b - a <= low.queue_cap
+                f.write(b"".join(low.p.descs[a:b]))
+                index.append([off, b - a])
+                off += 64 * (b - a)
+                del low.p.descs[a:b]
+        print(f"queues: {args.T} positions, {off / 2**20:.1f} MiB ({time.time() - t:.0f} s)", flush=True)
     from transformers import AutoTokenizer
-    tok = AutoTokenizer.from_pretrained(args.ckpt)
+    tok = AutoTokenizer.from_pretrained(args.ckpt, trust_remote_code=False)
     mark = "⁣MSG⁣"
     tmpl = tok.apply_chat_template([{"role": "user", "content": mark}], tokenize=False,
                                    add_generation_prompt=True, enable_thinking=False)
@@ -220,7 +245,8 @@ def export(args) -> None:
     la = not (low.q3 or low.gemma or low.gemma4)             # DeltaNet states: Qwen3.5 only
     min_fw = max(0x30500 if mem_bytes > DDR else 0, 0x30400 if args.state_dtype == "fp16" and la else 0,
                  0x00040001 if args.wbits == 4 else 0)   # bit 0: the W4A16 unit is present
-    m = dict(model=Path(args.ckpt).resolve().name, max_tokens=args.T, hidden=low.H, vocab=low.vocab,
+    m = dict(model=Path(args.ckpt).resolve().name, max_tokens=args.T, hidden=low.H,
+             vocab=int(emb.shape[0]) if nc else low.vocab,
              state_dtype=args.state_dtype if la else "fp32", wbits=args.wbits,
              min_firmware=min_fw,
              keep_layers=low.keep_layers,
@@ -228,18 +254,97 @@ def export(args) -> None:
              embed_scale=float(L.input_embedding(cfg, np.ones((1, 1), np.float32))[0, 0])
              if (low.gemma or low.gemma4) else None,
              image_bytes=image_bytes, state_end=low.scratch_end, qbase=low.qbase,
-             queue_cap=low.queue_cap, x0_off=low.x0.off, x0_ld=low.x0.ld, logits_off=low.logits.off,
+             queue_cap=low.queue_cap, x0_off=low.x0.off, x0_ld=low.x0.ld,
+             logits_off=low.logits.off if low.logits is not None else None,
              mem_bytes=mem_bytes, chat_prefix=pre, chat_suffix=post, eos_ids=[int(e) for e in eos],
-             queue_index=index, head_blocks=[lin.n for lin in low.head_lins])
+             queue_index=index, head_blocks=[lin.n for lin in low.head_lins],
+             noncausal=nc or None, y_off=low.y.off if nc else None, y_ld=low.y.ld if nc else None)
     if low.ple_dim:
         m.update(ple_cols=len(low.types) * low.ple_dim,
                  ple_scale=float(L.ple_embedding(cfg, np.ones((1, 1), np.float32))[0, 0]),
                  ple0_off=low.ple0.off, ple0_ld=low.ple0.ld)
     (out / "manifest.json").write_text(json.dumps(m))
     print(f"manifest: {({k: v for k, v in m.items() if k != 'queue_index'})}", flush=True)
+    if nc:
+        export_noncausal(low, out, args.T)
+        check_noncausal(low, out, args.T)
+        return
     export_chunks(low, out, args.T)
     if args.mtp:
         export_spec(low, out, args.T)
+
+
+def export_noncausal(low, out: Path, T: int) -> None:
+    """A noncausal model (VLX-Decide) reads the prompt in one pass, so a queue depends only on the
+    prompt length P (<= T). The per-token DeltaNet recurrence (6 * nv descriptors per token per LA
+    layer) is address-identical for every P: one T-token table per LA layer (queues_rec.bin), and per
+    P the body without it (queues_p.bin) plus the descriptor indices where each layer's table splices
+    in (manifest prompts.plan: [P, byte offset, descriptor count, split_0 .. split_{L-1}]; rec holds
+    [byte offset, descriptor count] per LA layer, so a layer's table is rec[offset : offset + 64 * 6 *
+    nv * P])."""
+    t = time.time()
+    m = json.loads((out / "manifest.json").read_text())
+    a = len(low.p.descs)
+    low.chunk(0, T)                                  # the recurrence on: record the per-layer spans
+    rec = [b"".join(low.p.descs[ra:rb]) for ra, rb in low.last_rec_spans]
+    del low.p.descs[a:]
+    per = 6 * low.nv
+    assert all(len(b) // 64 == per * T for b in rec), "unexpected LA recurrence table size"
+    off = 0
+    with open(out / "queues_rec.bin", "wb") as f:
+        m["rec"] = []
+        for b in rec:
+            f.write(b)
+            m["rec"].append([off, len(b) // 64])
+            off += len(b)
+    print(f"recurrence: {len(rec)} LA layers, {off / 2**20:.1f} MiB ({time.time() - t:.0f} s)", flush=True)
+    off, plan = 0, []
+    with open(out / "queues_p.bin", "wb") as f:
+        for P in range(1, T + 1):
+            body, splits = low.chunk_body(P)
+            assert len(splits) == len(rec)
+            assert len(body) // 64 + per * len(rec) * P <= low.queue_cap, \
+                f"P={P}: queue {len(body) // 64 + per * len(rec) * P} exceeds queue_cap {low.queue_cap}"
+            f.write(body)
+            plan.append([P, off, len(body) // 64, *splits])
+            off += len(body)
+    m["prompts"] = dict(rec_per_tok=per, plan=plan)
+    (out / "manifest.json").write_text(json.dumps(m))
+    print(f"prompts: {T} lengths, {off / 2**20:.1f} MiB ({time.time() - t:.0f} s)", flush=True)
+
+
+def check_noncausal(low, out: Path, T: int) -> None:
+    """Each P's assembled queue (body + the recurrence prefixes) must equal a direct single pass."""
+    m = json.loads((out / "manifest.json").read_text())
+    rec = (out / "queues_rec.bin").read_bytes()
+    bodies = (out / "queues_p.bin").read_bytes()
+    per = m["prompts"]["rec_per_tok"]
+    for P, off, cnt, *splits in m["prompts"]["plan"]:
+        body = bodies[off:off + 64 * cnt]
+        got, prev = bytearray(), 0
+        for li, sp in enumerate(splits):
+            got += body[64 * prev:64 * sp]
+            ro, _ = m["rec"][li]
+            got += rec[ro:ro + 64 * per * P]
+            prev = sp
+        got += body[64 * prev:]
+        a = len(low.p.descs)
+        low.chunk(0, P)
+        want = b"".join(low.p.descs[a:])
+        del low.p.descs[a:]
+        if bytes(got) != want:
+            from tars_mini import contract as C
+            n = min(len(got), len(want)) // 64
+            what = f"lengths {len(got) // 64} vs {len(want) // 64}"
+            for i in range(n):
+                u, v = bytes(got[64 * i:64 * i + 64]), want[64 * i:64 * i + 64]
+                if u != v:
+                    du, dv = C.decode(u), C.decode(v)
+                    what = "desc %d: %s" % (i, ", ".join(f"{k} {du[k]:#x} -> {dv[k]:#x}"
+                                                         for k in du if du[k] != dv[k]))
+                    break
+            raise AssertionError(f"P={P}: the assembled queue differs from a direct pass: {what}")
+    print(f"noncausal: {T} prompt lengths assemble byte-identically", flush=True)
 
 
 def export_spec(low, out: Path, T: int) -> None:
@@ -302,16 +407,23 @@ def chunks_only(args) -> None:
     m = json.loads((out / "manifest.json").read_text())
     cfg = model_config(args.ckpt)
     g4 = Q.is_gemma4(cfg)
+    nc = bool(m.get("noncausal"))
     w = Q.load_weights(args.ckpt, cfg, embed=True, ple_embed=False)
-    low = L.QwenLowering(cfg, w, max_tokens=m["max_tokens"], ddr_bytes=int(m.get("mem_bytes", DDR)), head=True,
-                         queue_cap=m["queue_cap"], scratch_bytes=(16 << 20) if g4 else (1 << 22),
+    low = L.QwenLowering(cfg, w, max_tokens=m["max_tokens"], ddr_bytes=int(m.get("mem_bytes", DDR)),
+                         head=not nc, queue_cap=m["queue_cap"],
+                         scratch_bytes=L.min_scratch_bytes(cfg, m["max_tokens"], noncausal=True) if nc
+                         else ((16 << 20) if g4 else (1 << 22)),
                          state_dtype=m.get("state_dtype", "fp32"),
-                         keep_layers=m.get("keep_layers", not g4), wbits=m.get("wbits", 8))
+                         keep_layers=m.get("keep_layers", not g4), wbits=m.get("wbits", 8), noncausal=nc)
     del w
     img = bytes(low.p.ddr[:low.end])
     have = (out / "image.bin").read_bytes()[:len(img)]
     assert img == have and low.qbase == m["qbase"], "the lowering does not match image.bin: export again"
     print("lowering matches image.bin", flush=True)
+    if nc:
+        export_noncausal(low, out, m["max_tokens"])
+        check_noncausal(low, out, m["max_tokens"])
+        return
     export_chunks(low, out, m["max_tokens"])
 
 
@@ -382,6 +494,9 @@ def main() -> int:
     ap.add_argument("--check-only", action="store_true")
     ap.add_argument("--chunks-only", action="store_true")
     ap.add_argument("--mtp", action="store_true", help="Qwen3.5: the MTP head and the speculative queues")
+    ap.add_argument("--noncausal", action="store_true",
+                    help="VLX-Decide and the like: the prompt is one noncausal pass, no LM head; the "
+                         "queues are per prompt length P (see export_noncausal)")
     ap.add_argument("--state-dtype", choices=("fp16", "fp32"), default="fp32",
                     help="DeltaNet S storage only; all arithmetic remains FP32. fp16 needs firmware v3.4, "
                          "changes outputs and measured slower on the KV260")
@@ -393,6 +508,10 @@ def main() -> int:
     if not args.check_only:
         export(args)
         selftest(out)
+    if args.noncausal:
+        m = json.loads((out / "manifest.json").read_text())
+        if m.get("noncausal"):
+            return 0                     # check_noncausal ran inside chunks_only; the decode check does not apply
     check(out)
     return 0
 

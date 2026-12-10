@@ -32,6 +32,9 @@ CFG_08B = dict(
     rope_parameters=dict(rope_type="default", rope_theta=10000000.0, partial_rotary_factor=0.25,
                          mrope_section=[11, 11, 10], mrope_interleaved=True),
 )
+# Qwen3.5-2B / VLX-Decide-1.0-2B text_config: same 24-layer 3 LA : 1 FA structure as 0.8B,
+# hidden 2048, MLP intermediate 6144 (> GEMV_K 4096: down_proj splits into two K=3072 blocks)
+CFG_2B = dict(CFG_08B, hidden_size=2048, intermediate_size=6144)
 # Qwen3-0.6B (Qwen/Qwen3-0.6B config.json): 28 full-attention layers (no output gate, QK-norm with
 # plain weights, full rotary), tied embeddings, vocabulary 151936
 VOCAB_Q3_06B = 151936
@@ -199,6 +202,7 @@ def random_weights(cfg, seed: int = 0, embed: bool = False) -> dict[str, np.ndar
 
 
 CKPT_PREFIX = "model.language_model."     # Qwen3_5 / Gemma4 conditional generation text model
+CKPT_PREFIX_VLX = "language_model."       # VLX-Decide (language_model.* without leading model.)
 CKPT_PREFIX_Q3 = "model."                 # Qwen3ForCausalLM's (and Gemma3ForCausalLM's)
 
 
@@ -213,7 +217,8 @@ def load_weights(path, cfg, embed: bool = False, ple_embed: bool | None = None) 
     if ple_embed is None:
         ple_embed = embed
     shapes = {n: tuple(p.shape) for n, p in _meta_model(cfg).state_dict().items()}
-    prefixes = (CKPT_PREFIX_Q3,) if is_qwen3(cfg) or is_gemma3(cfg) else (CKPT_PREFIX, CKPT_PREFIX_Q3)
+    prefixes = (CKPT_PREFIX_Q3,) if is_qwen3(cfg) or is_gemma3(cfg) \
+        else (CKPT_PREFIX, CKPT_PREFIX_VLX, CKPT_PREFIX_Q3)
 
     def wanted(n: str) -> bool:
         if n == "embed_tokens.weight":
@@ -306,13 +311,16 @@ class Run:
 
 def run_reference(cfg, weights: dict, x: np.ndarray, chunks: list[int], fake_quant: bool,
                   head: bool = False, ple: np.ndarray | None = None, wbits: int = 8,
-                  dtype: str = "fp32") -> Run:
+                  dtype: str = "fp32", noncausal: bool = False,
+                  position_ids: np.ndarray | None = None) -> Run:
     """Feed x (input embeddings) in chunks (the first is the prefill, then e.g. 1-token decode
     steps) through the layers with a cache; collect each layer's output and the final-norm
     output per chunk, and with `head` the last token's logits (the tied embedding; W8A8 as the
-    linears when fake_quant). The model shares the weights' memory."""
+    linears when fake_quant). With `noncausal`, full-attention layers attend over all prompt
+    positions in a single pass (`chunks == [P]`). The model shares the weights' memory."""
     torch = _torch()
     from transformers.cache_utils import DynamicCache
+    assert not noncausal or len(chunks) == 1, "noncausal full attention takes a single chunk [P]"
     m = _meta_model(cfg, dtype)
     td = torch.bfloat16 if dtype == "bfloat16" else torch.float32
     m.load_state_dict({k: torch.from_numpy(v).to(td) for k, v in weights.items()
@@ -341,19 +349,25 @@ def run_reference(cfg, weights: dict, x: np.ndarray, chunks: list[int], fake_qua
     outs: list[np.ndarray] = []
     hooks = [lay.register_forward_hook(lambda _m, _i, o: outs.append(o.detach().float().numpy().copy()))
              for lay in m.layers]
-    cache = DynamicCache(config=cfg)
+    cache = None if noncausal else DynamicCache(config=cfg)
     res, t0 = Run(), 0
     with torch.no_grad():
         for n in chunks:
             outs.clear()
             kw = {}
+            if noncausal:
+                kw["attention_mask"] = {"full_attention": None, "linear_attention": None}
+            if position_ids is not None:
+                pids = np.asarray(position_ids, np.int64)
+                assert pids.ndim == 2 and pids.shape[0] in (3, 4)
+                kw["position_ids"] = torch.from_numpy(pids[:, None, t0:t0 + n])
             if is_gemma4(cfg):
                 assert ple is not None, "Gemma 4 reference needs ple=[T, L*ple_dim]"
                 kw["per_layer_inputs"] = torch.from_numpy(
                     ple[t0:t0 + n].reshape(1, n, cfg.num_hidden_layers,
                                            cfg.hidden_size_per_layer_input)).to(td)
             y = m(inputs_embeds=torch.from_numpy(x[None, t0:t0 + n]).to(td), past_key_values=cache,
-                  use_cache=True, **kw).last_hidden_state
+                  use_cache=not noncausal, **kw).last_hidden_state
             res.layer_out.append([o[0] for o in outs])
             res.final.append(y[0].float().numpy().copy())
             if head:

@@ -145,6 +145,33 @@ tokens, **bit-identical** to the golden model), then Qwen3.5-0.8B with those row
 `<|image_pad|>` positions — 88 prompt tokens in 8.6 s, then 6.8 tok/s. Asked what is in the picture it
 answers 「左边：橘色虎斑猫…右边：金毛寻回犬幼犬，浅金色」, which is exactly the kitten and puppy in it.
 
+## VLX-Decide-1.0-2B (a decision model, not a chat one)
+
+[VLX-Decide-1.0-2B](https://huggingface.co/omlab/VLX-Decide-1.0-2B) answers one question about a
+JSON state: it returns an option's code (choice), a yes/no probability (noul) or a score. The
+backbone is Qwen3.5-2B (24 layers: 18 Gated DeltaNet + 6 gated full attention, H 2048, I 6144,
+GQA 8/2 with head 256) with **no LM head** — a code readout `[255, 2048]` scores the option letters
+and a pointer readout (256 wide) matches the last token against every option's last token — and its
+full attention is **noncausal**, so a question is one pass over the prompt, not a generation.
+
+The lowering has that mode now (`QwenLowering(..., noncausal=True)`): `chunk(0, P)` runs the prompt
+once, the delta-rule recurrence keeps fixed T-row buffers so its `6 * nv` descriptors per token are
+the same for every prompt length, the FA padding columns are driven to -inf with a row add before a
+mask-free softmax (no causal start), and the final-norm rows the readout needs come back on the host
+(`final_of`, `hidden_for_options`). The 2B's 6144-wide down projection splits into two K=3072 blocks
+(`_lin_auto`), the 248k-wide LM head is dropped, and `min_scratch_bytes(..., noncausal=True)` sizes
+the scratch region (measured peak 26.8 MB at T=128 and 53.5 MB at T=256).
+
+`tools/export_kv260.py --noncausal --T 128` writes the image plus one DeltaNet recurrence table per
+LA layer (`queues_rec.bin`) and one body per prompt length (`queues_p.bin`); the runtime splices the
+P-token prefix of each table into the P body at the exported split points, which assembles
+byte-identically to a direct single pass for all 32 lengths of a T=32 export. The W8A8 lowering
+reproduces its own transformers reference and the official FP32 runtime reproduces the published
+readout, so the two sides agree on what the model computes; `python -m pytest
+tests/test_vlx_decide.py -q` covers the split GEMM, the row mask and mask-free softmax, the assembly,
+the hidden read-back and the scratch bound. Plan, license notes and the board steps are in
+[docs/vlx_decide_2b/TODO.md](docs/vlx_decide_2b/TODO.md).
+
 ## Version history
 
 Hardware iterations, including simulation-only attempts marked below. Board measurements use a
@@ -239,6 +266,7 @@ To try it: `python tools/export_kv260.py --mtp --out deploy/kv260/data_mtp`, the
 | `docs/tars_kv260_history.html` | the project log: ASIC start, FPGA port, every version, lessons (Chinese) |
 | `docs/gemma3_1b/`, `docs/gemma4_w4/`, `docs/fp16_state_v34/`, `docs/profiling_v33/` | reports with the board logs (Chinese) |
 | `docs/qwen_vit/` | the vision tower: interface, lowering, cost, the KV260 profile, the measurements on the board |
+| `docs/vlx_decide_2b/` | VLX-Decide-1.0-2B: the plan and status, the official runtime's FP32 reference (`step1_reference.json`) |
 
 Quick start on the board: export the model data on a PC (`python tools/export_kv260.py --ckpt <Qwen3.5-0.8B>`),
 copy `deploy/kv260/` to the KV260, then `sudo ./setup.sh && sudo ./run.sh`. For an image, also export the

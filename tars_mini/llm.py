@@ -111,6 +111,7 @@ class Dev(Program):
     def gemm_rc(self, xq: V, srow: int, w: "QLin", y: V, act: int = C.ACT_NONE) -> None:
         """y = act((xq @ Wq.T) * srow[m] * scol[n] + b): W8A8 with per-token and per-channel scales."""
         assert xq.fmt == C.OUT_INT8 and xq.cols == w.k and y.cols == w.n and srow % 16 == 0
+        assert srow < (1 << 28), f"srow {srow:#x} >= 256 MiB overflows 24-bit HDR_RSV"
         assert y.fmt != C.OUT_FP16
         self._emit(OPCODE=C.OP_GEMM, CTRL=C.ctrl(C.QM_ROWCOL, fusion=int(act != C.ACT_NONE)),
                    EPI=C.epi(act, y.fmt, int(w.b_off is not None)), A_OFF=xq.off, W_OFF=w.w_off,
@@ -210,10 +211,35 @@ def ple_embedding(cfg, rows: np.ndarray) -> np.ndarray:
     return (rows * F32(cfg.hidden_size_per_layer_input ** 0.5)).astype(F32)
 
 
+def min_scratch_bytes(cfg, max_tokens: int, noncausal: bool = False) -> int:
+    """Upper bound on one layer's scratch bytes for chunks up to `max_tokens` rows (4 MiB aligned).
+    The noncausal bound keeps the LA layer's fixed T-row recurrence buffers (six of them) and pads the
+    analytic sum by 25% + 1 MiB: measured on VLX-Decide-2B at T = 16 .. 512 it stays above the peak
+    (chunk's `scratch_high`), and every step asserts against it anyway."""
+    H, I = cfg.hidden_size, cfg.intermediate_size
+    nk = getattr(cfg, "linear_num_key_heads", 0)
+    nv = getattr(cfg, "linear_num_value_heads", 0)
+    dk = getattr(cfg, "linear_key_head_dim", 0)
+    dv = getattr(cfg, "linear_value_head_dim", 0)
+    nh, nkv, hd = cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim
+    kd, vd = nk * dk, nv * dv
+    T, Tp = max_tokens, pad16(max_tokens)
+    la = 4 * T * (3 * H + 4 * kd + 6 * vd + 4 * nv + 2 * I + H) + T * (2 * H + vd + I) + 4096
+    fa = 4 * T * (3 * H + 5 * nh * hd + 2 * nkv * hd + 2 * I + H) + T * (2 * H + nh * hd + I) + 8 * T * Tp + 4096
+    need = max(la if kd else 0, fa)
+    if noncausal:
+        need = need * 5 // 4 + (1 << 20)
+    need = max(need, 1 << 22)
+    if not noncausal and T <= 16:
+        return max(1 << 22, -(-need // (1 << 22)) * (1 << 22))
+    return -(-need // (4 << 20)) * (4 << 20)
+
+
 class QwenLowering:
     def __init__(self, cfg, weights: dict[str, np.ndarray], max_tokens: int, ddr_bytes: int = 1 << 27,
                  head: bool = False, queue_cap: int = 0, scratch_bytes: int = 1 << 22, verify_rows: int = 1,
-                 mtp: bool = False, state_dtype: str = "fp32", keep_layers: bool = True, wbits: int = 8):
+                 mtp: bool = False, state_dtype: str = "fp32", keep_layers: bool = True, wbits: int = 8,
+                 noncausal: bool = False):
         if state_dtype not in ("fp32", "fp16"):
             raise ValueError("state_dtype must be fp32 or fp16")
         if wbits not in (4, 8):
@@ -222,6 +248,10 @@ class QwenLowering:
         self.state_dtype = state_dtype
         self.state_fmt = C.OUT_FP16 if state_dtype == "fp16" else C.OUT_FP32
         self.keep_layers = keep_layers
+        self.noncausal = noncausal
+        self._emit_rec = True
+        self.last_rec_spans: list[tuple[int, int]] = []
+        self.scratch_high = 0                    # the largest measured scratch use per layer (see chunk)
         self.cfg, self.w, self.T = cfg, weights, max_tokens
         self.mtp = mtp                           # Qwen3.5's MTP head (weights["mtp.*"]): mtp_chunk drafts a token
         self.verify_rows = verify_rows           # logits rows a chunk can return (speculative decoding)
@@ -234,6 +264,9 @@ class QwenLowering:
         # than the context changes nothing), four norms per layer, GeGLU, a RoPE base per layer type
         self.gemma = mt == "gemma3_text"
         self.gemma4 = mt == "gemma4_text"
+        if noncausal:
+            assert not (mtp or self.q3 or self.gemma or self.gemma4), \
+                "noncausal mode is supported on Qwen3.5 backbones without MTP"
         self.types = list(c.layer_types)
         assert not self.q3 or set(self.types) == {"full_attention"}
         if self.gemma:
@@ -320,6 +353,13 @@ class QwenLowering:
         return [QLin(self.p.put(np.ascontiguousarray(qw.q[:, c:c + kb]), "i1"), s, None, qw.n, kb)
                 for c in range(0, qw.k, kb)]
 
+    def _lin_auto(self, w: np.ndarray, bias: np.ndarray | None = None) -> QLin | list[QLin]:
+        """Single QLin when K <= GEMV_K; K-split blocks via lin_k when K > GEMV_K (e.g. 2B down_proj)."""
+        if w.shape[1] > GEMV_K:
+            assert bias is None
+            return self.lin_k(w)
+        return self.lin(w, bias)
+
     def gamma1(self, w: np.ndarray, mul: float = 1.0) -> V:
         """The RMSNorm weight as gamma: Qwen3.5 / Gemma 3 zero-centered one, fp32(1 + w) (as torch:
         1.0 + weight.float()); Qwen3 / Gemma 4, w itself. Times `mul`: the attention scaling folded
@@ -355,7 +395,7 @@ class QwenLowering:
             qscale=p.const(np.full(self.dk, F32(self.dk ** -0.5))),
             kscale=p.const(np.ones(self.dk, F32)),
             gate=self.lin(W[L + "mlp.gate_proj.weight"]), up=self.lin(W[L + "mlp.up_proj.weight"]),
-            down=self.lin(W[L + "mlp.down_proj.weight"]))
+            down=self._lin_auto(W[L + "mlp.down_proj.weight"]))
         cw = W[la + "conv1d.weight"][:, 0, :]                  # [C, 4]
         self.taps = cw.shape[1]
         d["conv"] = {n: [p.const(cw[o:o + dd, j]) for j in range(self.taps)]
@@ -413,9 +453,9 @@ class QwenLowering:
             q=q, g=g,
             k=self.lin(W[sa + "k_proj.weight"]), v=self.lin(W[sa + "v_proj.weight"]),
             qn=self.gamma1(W[sa + "q_norm.weight"], self.qmul), kn=self.gamma1(W[sa + "k_norm.weight"]),
-            o=self.lin(W[sa + "o_proj.weight"]),
+            o=self._lin_auto(W[sa + "o_proj.weight"]),
             gate=self.lin(W[A + "mlp.gate_proj.weight"]), up=self.lin(W[A + "mlp.up_proj.weight"]),
-            down=self.lin(W[A + "mlp.down_proj.weight"]))
+            down=self._lin_auto(W[A + "mlp.down_proj.weight"]))
 
     def _weights(self) -> None:
         p = self.p
@@ -462,6 +502,12 @@ class QwenLowering:
             self.rope_tabs = {t: table(self.cfg.rope_parameters[t]["rope_theta"]) for t in sorted(set(self.types))}
         else:
             self.rope_tab = table(self.cfg.rope_parameters["rope_theta"])
+        if self.noncausal:
+            # 16-byte aligned row-mask vectors: +0.0 on [0, n) and -inf on [n, pad16(n))
+            self.nc_masks = [
+                p.const(np.concatenate([np.zeros(self.Tp + r, F32), np.full(16, F32(-np.inf), F32)]))
+                for r in range(4)
+            ]
         if self.softcap is not None:
             sc = float(self.softcap)
             self.sc_inv2 = p.const(np.array([F32(2.0 / sc)], F32))
@@ -474,6 +520,13 @@ class QwenLowering:
             e = self.w["embed_tokens.weight"]
             hr = head_rows(e.shape[0])
             self.head_lins = [self.lin(e[r:r + hr]) for r in range(0, e.shape[0], hr)]
+
+    def _nc_mask(self, n: int, nk: int) -> V:
+        """[1, nk] FP32 row mask with 0.0 on [0, n) and -inf on [n, nk), 16-byte aligned."""
+        assert 1 <= n <= nk <= self.Tp and nk - n < 16
+        r = n & 3
+        off = self.nc_masks[r].off + 4 * (self.Tp - (n - r))
+        return V(off, 1, nk, 4 * nk)
 
     def embed(self, ids) -> np.ndarray:
         """The host's lookup: input embeddings [len(ids), H] fp32."""
@@ -504,22 +557,36 @@ class QwenLowering:
             self.ple0 = self.ple = None
         self.y = p.mat(T, H)                       # after the final norm
         self.st = []
-        last_kv: dict[str, dict] = {}
-        first_kv = getattr(self, "first_kv_shared", len(self.types))
-        for i, t in enumerate(self.types):
-            if t == "linear_attention":
-                # conv inputs, rows t + hist (the first hist rows are the zero history); DeltaNet states
-                # with the MTP two copies: a verify's last token updates the other one (see _la)
-                self.st.append(dict(cin={n: p.mat(T + hist, d) for n, d in (("q", kd), ("k", kd), ("v", vd))},
-                                    S=[[p.mat(self.dk, self.dv, self.state_fmt) for _ in range(self.nv)]
-                                       for _ in range(2 if self.mtp else 1)]))
-            elif i < first_kv:                     # KV cache (zero padded)
-                hd = self._layer_hd(t) if hasattr(self, "ghd") else self.hd
-                kv = dict(kc=p.mat(self.Tp, self.nkv * hd), vc=p.mat(self.Tp, self.nkv * hd))
-                self.st.append(kv)
-                last_kv[t] = kv
-            else:                                  # KV-shared layer: reuses last non-shared layer of same type
-                self.st.append(last_kv[t])
+        if getattr(self, "noncausal", False):
+            # Single-pass chunk(0, P): conv rows [0, hist) stay zero and [hist, hist+P) are rewritten per LA
+            # layer; FA overwrites [0, P) and masks [P, nk) to -inf. Only S must start at zero per LA layer.
+            cin_shared = ({n: p.mat(T + hist, d) for n, d in (("q", kd), ("k", kd), ("v", vd))}
+                          if "linear_attention" in self.types else None)
+            kv_shared = (dict(kc=p.mat(self.Tp, self.nkv * self.hd), vc=p.mat(self.Tp, self.nkv * self.hd))
+                         if "full_attention" in self.types else None)
+            for t in self.types:
+                if t == "linear_attention":
+                    self.st.append(dict(cin=cin_shared,
+                                        S=[[p.mat(self.dk, self.dv, self.state_fmt) for _ in range(self.nv)]]))
+                else:
+                    self.st.append(kv_shared)
+        else:
+            last_kv: dict[str, dict] = {}
+            first_kv = getattr(self, "first_kv_shared", len(self.types))
+            for i, t in enumerate(self.types):
+                if t == "linear_attention":
+                    # conv inputs, rows t + hist (the first hist rows are the zero history); DeltaNet states
+                    # with the MTP two copies: a verify's last token updates the other one (see _la)
+                    self.st.append(dict(cin={n: p.mat(T + hist, d) for n, d in (("q", kd), ("k", kd), ("v", vd))},
+                                        S=[[p.mat(self.dk, self.dv, self.state_fmt) for _ in range(self.nv)]
+                                           for _ in range(2 if self.mtp else 1)]))
+                elif i < first_kv:                 # KV cache (zero padded)
+                    hd = self._layer_hd(t) if hasattr(self, "ghd") else self.hd
+                    kv = dict(kc=p.mat(self.Tp, self.nkv * hd), vc=p.mat(self.Tp, self.nkv * hd))
+                    self.st.append(kv)
+                    last_kv[t] = kv
+                else:                              # KV-shared layer: reuses last non-shared layer of same type
+                    self.st.append(last_kv[t])
         if self.mtp:                               # the MTP layer's KV cache (row r: token r + 1, hidden r)
             self.mst = dict(kc=p.mat(self.Tp, self.nkv * self.hd), vc=p.mat(self.Tp, self.nkv * self.hd))
         self.logits = p.mat(self.verify_rows, self.vocab) if self.head else None   # the chunk's last token (or tokens)
@@ -551,8 +618,12 @@ class QwenLowering:
         Each head block writes its n rows densely (LDY16 cannot span a vocabulary-wide row).
         parity: the DeltaNet state copy in use; spec: the last token writes the other copy, so a
         rejected draft leaves this one as it was after token n - 2 (accepted: the parity flips)."""
+        if self.noncausal:
+            assert t0 == 0 and not all_rows and not spec and parity == 0, \
+                "noncausal mode runs the whole prompt in one chunk(0, P)"
         assert not all_rows or n <= self.verify_rows
         self.parity, self.spec = parity, spec
+        self.last_rec_spans = []
         p = self.p
         if self.ple_dim:
             p.top = self.scratch0
@@ -562,6 +633,7 @@ class QwenLowering:
             p.top = self.scratch0                  # this layer's temporaries over the last layer's
             (self._la if t == "linear_attention" else self._fa)(i, t0, n)
             assert p.top <= self.scratch_end, "scratch_bytes too small for this chunk"
+            self.scratch_high = max(self.scratch_high, p.top - self.scratch0)
         p.top = self.scratch0
         p.norm(self.xs[-1].rowv(t0, n), self.final_norm, self.eps, self.y.rowv(t0, n))
         if self.head:
@@ -569,6 +641,21 @@ class QwenLowering:
             self._head(self.y.rowv(t0 + n - r, r))
         assert p.top <= self.scratch_end, "scratch_bytes too small for this chunk"
         p.top = self.end                           # anything allocated later (the queue) after the weights
+
+    def chunk_body(self, n: int) -> tuple[bytes, list[int]]:
+        """Noncausal body descriptors for prompt length `n` without the 96*n LA recurrence loops,
+        plus the descriptor indices where each LA layer's recurrence prefix [0 : 96*n] splices in."""
+        assert self.noncausal and 1 <= n <= self.T
+        a = len(self.p.descs)
+        self._emit_rec = False
+        try:
+            self.chunk(0, n)
+        finally:
+            self._emit_rec = True
+        splits = [s - a for s, _ in self.last_rec_spans]
+        raw = b"".join(self.p.descs[a:])
+        del self.p.descs[a:]
+        return raw, splits
 
     def swap_state(self) -> None:
         """Copy the second DeltaNet state copy to the first, so plain queues (parity 0) can follow."""
@@ -642,6 +729,13 @@ class QwenLowering:
     def _la(self, li: int, t0: int, n: int) -> None:
         p, w, st = self.p, self.lw[li], self.st[li]
         kd, vd, hist = self.nk * self.dk, self.nv * self.dv, self.taps - 1
+        if self.noncausal:
+            # Fixed scratch offsets independent of prompt length n so the 96*n recurrence descriptors
+            # are a prefix [0 : 96*n] of the single T-token recurrence table per LA layer.
+            beta_b, decay_b = p.mat(self.T, self.nv), p.mat(self.T, self.nv)
+            qn_b, kn_b = p.mat(self.T, kd), p.mat(self.T, kd)
+            vv_b, o_b = p.mat(self.T, vd), p.mat(self.T, vd)
+            kvm, dl = p.mat(1, self.dv), p.mat(1, self.dv)
         x = self.xs[li].rowv(t0, n)
         h = p.mat(n, self.H)
         p.norm(x, w["ln_in"], self.eps, h)
@@ -651,12 +745,13 @@ class QwenLowering:
             self.linear(h, w[nm], st["cin"][nm].rowv(hist + t0, n), qs=qs)
         z = p.mat(n, vd)
         self.linear(h, w["z"], z, qs=qs)
-        beta, sp = p.mat(n, self.nv), p.mat(n, self.nv)
+        beta = beta_b.rowv(0, n) if self.noncausal else p.mat(n, self.nv)
+        sp = p.mat(n, self.nv)
         self.linear(h, w["b"], beta, act=C.ACT_SIGMOID, qs=qs)
         self.linear(h, w["a"], sp, act=C.ACT_SOFTPLUS, qs=qs)       # + dt_bias (the GEMM's bias)
         g = p.mat(n, self.nv)
         p.elt(C.ELT_MUL, sp, w["negA"], g, bmode=C.BM_ROW)          # g = -exp(A_log) * softplus
-        decay = p.mat(n, self.nv)
+        decay = decay_b.rowv(0, n) if self.noncausal else p.mat(n, self.nv)
         p.act(g, C.ACT_EXP, decay)
         # causal depthwise conv (taps over rows t-3..t), then SiLU
         conv = {}
@@ -665,30 +760,35 @@ class QwenLowering:
             p.elt(C.ELT_MUL, src.rowv(t0, n), w["conv"][nm][0], acc, bmode=C.BM_ROW)
             for j in range(1, self.taps):
                 p.elt(C.ELT_MULADD, src.rowv(t0 + j, n), w["conv"][nm][j], acc, bmode=C.BM_ROW, c=acc)
-            o = p.mat(n, d)
-            p.act(acc, C.ACT_SILU, o)
-            conv[nm] = o
+            co = vv_b.rowv(0, n) if (self.noncausal and nm == "v") else p.mat(n, d)
+            p.act(acc, C.ACT_SILU, co)
+            conv[nm] = co
         # q, k: L2 norm per head (q also scaled by dk^-0.5 through gamma)
-        qn, kn = p.mat(n, kd), p.mat(n, kd)
+        qn = qn_b.rowv(0, n) if self.noncausal else p.mat(n, kd)
+        kn = kn_b.rowv(0, n) if self.noncausal else p.mat(n, kd)
         p.norm(conv["q"].heads(self.dk), w["qscale"], 1e-6, qn.heads(self.dk), l2=True)
         p.norm(conv["k"].heads(self.dk), w["kscale"], 1e-6, kn.heads(self.dk), l2=True)
         qh, kh, vh = qn.heads(self.dk), kn.heads(self.dk), conv["v"].heads(self.dv)
         # the gated delta rule, token by token, head by head
-        o = p.mat(n, vd)
+        o = o_b.rowv(0, n) if self.noncausal else p.mat(n, vd)
         oh = o.heads(self.dv)
-        kvm, dl = p.mat(1, self.dv), p.mat(1, self.dv)
-        for t in range(n):
-            for hh in range(self.nv):
-                r = t * self.nv + hh
-                # the decay pass reads the state in use; a verify's last token writes the other copy
-                S0 = st["S"][self.parity][hh]
-                S = st["S"][1 - self.parity][hh] if self.spec and t == n - 1 else S0
-                p.elt(C.ELT_MUL, S0, decay.rowv(t, 1).colv(hh, 1), S, bmode=C.BM_SCALAR)
-                p.fdot(kh.rowv(r, 1), S, kvm, nn=True)                       # kv_mem = S^T k
-                p.elt(C.ELT_SUB, vh.rowv(r, 1), kvm, dl)                     # v - kv_mem
-                p.elt(C.ELT_MUL, dl, beta.rowv(t, 1).colv(hh, 1), dl, bmode=C.BM_SCALAR)
-                p.elt(C.ELT_MULADD, dl, kh.rowv(r, 1), S, bmode=C.BM_COL, arow=True, c=S)  # S += k (x) delta
-                p.fdot(qh.rowv(r, 1), S, oh.rowv(r, 1), nn=True)             # out = S^T q
+        if not self.noncausal:
+            kvm, dl = p.mat(1, self.dv), p.mat(1, self.dv)
+        rec_a = len(p.descs)
+        if self._emit_rec:
+            for t in range(n):
+                for hh in range(self.nv):
+                    r = t * self.nv + hh
+                    # the decay pass reads the state in use; a verify's last token writes the other copy
+                    S0 = st["S"][self.parity][hh]
+                    S = st["S"][1 - self.parity][hh] if self.spec and t == n - 1 else S0
+                    p.elt(C.ELT_MUL, S0, decay.rowv(t, 1).colv(hh, 1), S, bmode=C.BM_SCALAR)
+                    p.fdot(kh.rowv(r, 1), S, kvm, nn=True)                       # kv_mem = S^T k
+                    p.elt(C.ELT_SUB, vh.rowv(r, 1), kvm, dl)                     # v - kv_mem
+                    p.elt(C.ELT_MUL, dl, beta.rowv(t, 1).colv(hh, 1), dl, bmode=C.BM_SCALAR)
+                    p.elt(C.ELT_MULADD, dl, kh.rowv(r, 1), S, bmode=C.BM_COL, arow=True, c=S)  # S += k (x) delta
+                    p.fdot(qh.rowv(r, 1), S, oh.rowv(r, 1), nn=True)             # out = S^T q
+        self.last_rec_spans.append((rec_a, len(p.descs)))
         # gated RMSNorm per head, then silu(z) * it
         on, og = p.mat(n, vd), p.mat(n, vd)
         p.norm(oh, w["gnorm"], self.eps, on.heads(self.dv))
@@ -732,17 +832,22 @@ class QwenLowering:
             kn = p.mat(n, nkv * hd)
             p.norm(k.heads(hd), w["kn"], self.eps, kn.heads(hd))
             p.rope(kn.heads(hd), tab, nkv, rot, kc.rowv(t0, n).heads(hd))
-        # attention per query head over keys [0, t0 + n) (padded to 16, masked causally)
+        # attention per query head over keys [0, t0 + n) (padded to 16, masked causally or noncausally)
         nk = pad16(t0 + n)
         att = p.mat(n, nh * hd)
         sc, pr = p.mat(n, nk), p.mat(n, nk)
+        m_row = self._nc_mask(n, nk) if self.noncausal else None
         for hh in range(nh):
             kv = hh // (nh // nkv)
             qv = V(qr.off + hh * hd * 4, n, hd, qr.ld)
             kmat = V(kc.off + kv * hd * 4, nk, hd, kc.ld)
             vmat = V(vc.off + kv * hd * 4, nk, hd, vc.ld)
             p.fdot(qv, kmat, sc, nn=False)                           # scores (scaling in q_norm)
-            p.softmax_causal(sc, pr, t0 + 1)
+            if self.noncausal:
+                p.elt(C.ELT_ADD, sc, m_row, sc, bmode=C.BM_ROW)      # padded columns [n, nk) -> -inf
+                p.rowop(sc, C.ROW_SOFTMAX, pr)
+            else:
+                p.softmax_causal(sc, pr, t0 + 1)
             p.fdot(pr, vmat, V(att.off + hh * hd * 4, n, hd, att.ld), nn=True)
         if w["g"] is not None:
             ga = p.mat(n, nh * hd)
@@ -898,3 +1003,19 @@ class QwenLowering:
 
     def read_final(self, m, t0: int, n: int) -> np.ndarray:
         return self._read(m, self.y.rowv(t0, n))
+
+    def final_of(self, ddr, n: int, t0: int = 0) -> np.ndarray:
+        """Read final-norm hidden rows [t0, t0 + n) from raw DDR bytes / buffer."""
+        a = self.p.base + self.y.off + t0 * self.y.ld
+        return np.stack([np.frombuffer(bytes(ddr[a + r * self.y.ld:a + r * self.y.ld + 4 * self.H]), "<f4")
+                         for r in range(n)])
+
+    def hidden_for_options(self, ddr, n: int, option_last_pos) -> tuple[np.ndarray, np.ndarray]:
+        """Return (h_last [H], h_options [K, H]) from final-norm hidden rows [0, n) in DDR."""
+        assert 1 <= n <= self.T
+        a = self.p.base + self.y.off
+        row = lambda r: np.frombuffer(bytes(ddr[a + r * self.y.ld:a + r * self.y.ld + 4 * self.H]), "<f4").copy()
+        h_last = row(n - 1)
+        opts = [row(int(r)) if int(r) >= 0 else np.zeros(self.H, F32) for r in option_last_pos]
+        h_opts = np.stack(opts, axis=0) if opts else np.zeros((0, self.H), F32)
+        return h_last, h_opts
