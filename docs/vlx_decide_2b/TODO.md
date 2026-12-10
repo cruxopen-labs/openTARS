@@ -38,15 +38,28 @@ each option). Target: W8A8 on the v4.0 bitstream (W4A16 does not fit on the devi
 Checks (2026-12-11): FP32 `run_reference` reproduces the official CPU runtime on all three sample
 questions (max |diff| 2e-6 on the combined logits, `docs/vlx_decide_2b/step1_reference.json`); the
 W8A8 lowering against the same reference on CFG_SMALL with I=4608 (the K split) at P = 1/11/16/19/24
-gives 8e-8 .. 3e-5 relative on the final-norm rows; on the real 2B at P=111 the readout logits land
-within 0.24 of FP32 with the same argmax; `--noncausal --T 32` exports and every one of the 32 prompt
-lengths assembles byte-identically to a direct single pass.
+gives 8e-8 .. 3e-5 relative on the final-norm rows; on the real 2B at P = 122 / 113 / 111 the golden
+readout keeps every argmax (|golden - FP32| <= 0.25, |golden - W8A8 torch| <= 0.44) --
+`docs/vlx_decide_2b/step2_golden_readout.json`; `--noncausal --T 32` exports and every one of the 32
+prompt lengths assembles byte-identically to a direct single pass.
 
 ## Step 3: host-side readout (numpy on the ARM)
 
-- [ ] code logits = h_last @ readout.T (FP32)
-- [ ] pointer: gate * <W_q h_last, W_k e_j> / 16, added to the code logits; mask invalid options; softmax
-- [ ] Prompt format and option_index as in the official `vlx_decide/data.py`
+- [x] code logits = h_last @ readout.T (FP32)
+- [x] pointer: gate * <W_q h_last, W_k e_j> / 16, added to the code logits; mask invalid options; softmax
+- [x] Prompt format and option_index as in the official `vlx_decide/data.py`
+
+`deploy/kv260/sw/vlx_decide.py` (numpy only, no torch and no transformers: `tokenizers.Tokenizer`
+for the ids and the character offsets). `tools/export_kv260.py` writes `readout.npz` and the chat
+template's three pieces (`sys_prefix`, `user_mid`, `assistant_suffix`) plus `answer_codes` /
+`answer_ids` into the manifest.
+
+Checks (2026-12-11, `tests/test_vlx_readout.py`: 23 numpy tests always, one more with the checkpoint):
+the rendered prompt text, the token ids and `option_last_pos` equal the official runtime's for all
+three question types ([87, 94, 101] / [86, 92] / [82, 86, 90]) -- i.e. `option_spans` + `option_index`
+reproduce `data.Collator._option_index` with a fast tokenizer; code, pointer and combined logits land
+within 2e-6 of `step1_reference.json` and the probabilities within 6e-7; the answers (`choice` /
+`noul` / `score`, with `confidence` and `legend`) match the official ones.
 
 ## Step 4: accuracy (golden model)
 

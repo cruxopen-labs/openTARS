@@ -172,6 +172,18 @@ tests/test_vlx_decide.py -q` covers the split GEMM, the row mask and mask-free s
 the hidden read-back and the scratch bound. Plan, license notes and the board steps are in
 [docs/vlx_decide_2b/TODO.md](docs/vlx_decide_2b/TODO.md).
 
+The host side is `deploy/kv260/sw/vlx_decide.py`: numpy only (no torch, no `transformers`, so it also
+runs on the KV260's ARM cores). The export stores the chat template's three pieces and the 255
+single-token answer codes in the manifest and the readout in `readout.npz`; the module then rebuilds
+the prompt, finds each option's last token from the fast tokenizer's character offsets the way
+`data.Collator` does it, and adds the code readout `h_last @ W_ro.T` to the pointer term
+`gate * <W_q h_last, W_k e_j> / 16` before one softmax over the valid options. On the three sample
+questions it reproduces the official runtime exactly: same prompt text, same token ids, same option
+positions (122 / 113 / 111 tokens), logits within 2e-6 and probabilities within 6e-7, with the same
+`choice` / `noul` / `score` answers (`tests/test_vlx_readout.py`). The same three questions through the
+golden model (the descriptors the board runs) keep every argmax, at most 0.25 off FP32
+([`step2_golden_readout.json`](docs/vlx_decide_2b/step2_golden_readout.json)).
+
 ## Version history
 
 Hardware iterations, including simulation-only attempts marked below. Board measurements use a
@@ -266,7 +278,7 @@ To try it: `python tools/export_kv260.py --mtp --out deploy/kv260/data_mtp`, the
 | `docs/tars_kv260_history.html` | the project log: ASIC start, FPGA port, every version, lessons (Chinese) |
 | `docs/gemma3_1b/`, `docs/gemma4_w4/`, `docs/fp16_state_v34/`, `docs/profiling_v33/` | reports with the board logs (Chinese) |
 | `docs/qwen_vit/` | the vision tower: interface, lowering, cost, the KV260 profile, the measurements on the board |
-| `docs/vlx_decide_2b/` | VLX-Decide-1.0-2B: the plan and status, the official runtime's FP32 reference (`step1_reference.json`) |
+| `docs/vlx_decide_2b/` | VLX-Decide-1.0-2B: the plan and status, the official runtime's FP32 reference (`step1_reference.json`) and the golden readout of the sample questions (`step2_golden_readout.json`) |
 
 Quick start on the board: export the model data on a PC (`python tools/export_kv260.py --ckpt <Qwen3.5-0.8B>`),
 copy `deploy/kv260/` to the KV260, then `sudo ./setup.sh && sudo ./run.sh`. For an image, also export the

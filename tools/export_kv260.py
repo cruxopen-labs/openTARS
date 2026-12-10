@@ -156,6 +156,46 @@ def _share_or_write_ple(ckpt, cfg, out: Path, share_from: str | None) -> tuple[i
     raise ValueError(f"{ckpt}: missing embed_tokens_per_layer.weight")
 
 
+def answer_codes(tok, limit: int = 255) -> tuple[list[str], list[int]]:
+    """The first 255 codes (A..Z, AA..) that stay one token right after the assistant prefix, the way
+    vlx_decide/compat/core_format.py picks them: the option is written as a bare token there."""
+    import itertools
+    import string
+    prefix = tok.apply_chat_template([{"role": "user", "content": "Choose an option."}], tokenize=False,
+                                     add_generation_prompt=True, enable_thinking=False)
+    prefix_ids = tok.encode(prefix, add_special_tokens=False)
+    codes, ids = [], []
+    candidates = list(string.ascii_uppercase) + ["".join(p)
+                                                 for p in itertools.product(string.ascii_uppercase, repeat=2)]
+    for code in candidates:
+        enc = tok.encode(code, add_special_tokens=False)
+        if len(enc) != 1 or enc[0] in ids:
+            continue
+        if tok.encode(prefix + code, add_special_tokens=False) != prefix_ids + enc:
+            continue
+        codes.append(code)
+        ids.append(int(enc[0]))
+        if len(codes) == limit:
+            return codes, ids
+    raise ValueError(f"tokenizer provides {len(codes)} distinct single-token answer codes, {limit} needed")
+
+
+def write_readout(ckpt, out: Path) -> dict:
+    """VLX-Decide's readout as readout.npz (FP32, numpy on the host/board) and the decision config's
+    constants: code logits are ``h_last @ readout.T / temperature``, and the pointer adds
+    ``gate * <W_q h_last, W_k e_j> / sqrt(256)`` with e_j the last option token's hidden state."""
+    from safetensors.numpy import load_file
+    dec = json.loads((Path(ckpt) / "decision_config.json").read_text())
+    ro = load_file(str(Path(ckpt) / "readout.safetensors"))["weight"].astype(np.float32)
+    pt = load_file(str(Path(ckpt) / "pointer.safetensors"))
+    np.savez(out / "readout.npz", readout=ro,
+             pointer_query=pt["query.weight"].astype(np.float32),
+             pointer_key=pt["key.weight"].astype(np.float32),
+             pointer_gate=pt["gate"].astype(np.float32),
+             temperature=np.float32(dec.get("temperature", 1.0)))
+    return dec
+
+
 def export(args) -> None:
     from tars_mini import llm as L
     from tars_mini import qwen_ref as Q
@@ -242,6 +282,16 @@ def export(args) -> None:
     for fn in ("tokenizer.json", "tokenizer_config.json"):
         if (Path(args.ckpt) / fn).exists():
             shutil.copy(Path(args.ckpt) / fn, out / fn)
+    nc_meta = {}
+    if nc:                                                    # VLX-Decide: a system turn and the answer codes
+        m1, m2 = "⁣SYS⁣", "⁣USR⁣"
+        t3 = tok.apply_chat_template([{"role": "system", "content": m1}, {"role": "user", "content": m2}],
+                                     tokenize=False, add_generation_prompt=True, enable_thinking=False)
+        sys_pre, rest = t3.split(m1)
+        user_mid, asst_suf = rest.split(m2)
+        codes, code_ids = answer_codes(tok)
+        nc_meta = dict(sys_prefix=sys_pre, user_mid=user_mid, assistant_suffix=asst_suf,
+                       answer_codes=codes, answer_ids=code_ids)
     la = not (low.q3 or low.gemma or low.gemma4)             # DeltaNet states: Qwen3.5 only
     min_fw = max(0x30500 if mem_bytes > DDR else 0, 0x30400 if args.state_dtype == "fp16" and la else 0,
                  0x00040001 if args.wbits == 4 else 0)   # bit 0: the W4A16 unit is present
@@ -258,7 +308,10 @@ def export(args) -> None:
              logits_off=low.logits.off if low.logits is not None else None,
              mem_bytes=mem_bytes, chat_prefix=pre, chat_suffix=post, eos_ids=[int(e) for e in eos],
              queue_index=index, head_blocks=[lin.n for lin in low.head_lins],
-             noncausal=nc or None, y_off=low.y.off if nc else None, y_ld=low.y.ld if nc else None)
+             noncausal=nc or None, y_off=low.y.off if nc else None, y_ld=low.y.ld if nc else None,
+             **nc_meta)
+    if nc:
+        write_readout(args.ckpt, out)
     if low.ple_dim:
         m.update(ple_cols=len(low.types) * low.ple_dim,
                  ple_scale=float(L.ple_embedding(cfg, np.ones((1, 1), np.float32))[0, 0]),

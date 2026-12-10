@@ -1,0 +1,56 @@
+{
+  "about": "VLX-Decide-1.0-2B, the 24-layer text backbone over the whole prompt in one noncausal pass, W8A8 (the board path) against FP32 and against docs/vlx_decide_2b/step1_reference.json. The sample record is the one of Step 1; a fresh lowering per prompt (a lowering instance cannot be re-run: Program.build caches queue_off and returns its own ddr).",
+  "record": "docs/vlx_decide_2b/step1_reference.json: record",
+  "golden_note": "w8a8_golden ran on the golden model (tars_mini.golden, gemv_only) on the PC: the same descriptors the board would run, 420-460 s per prompt.",
+  "lowering": {"max_tokens": 128, "scratch_bytes": 29360128, "state_end": 59768832, "end": 1438310400},
+  "questions": {
+    "route": {
+      "type": "choice",
+      "prompt_len": 122,
+      "descriptors": 211909,
+      "fp32": {"combined": [5.920070, -0.861350, -1.369480], "probabilities": [0.998186, 0.001133, 0.000681]},
+      "w8a8_torch": {"combined": [6.100800, -1.034790, -1.562630],
+                     "probabilities": [0.998736, 0.000795, 0.000469]},
+      "w8a8_golden": {"combined": [5.760350, -0.662550, -1.124470],
+                      "probabilities": [0.997360, 0.001620, 0.001021]},
+      "golden_minus_fp32_max": 0.245,
+      "golden_minus_w8a8_torch_max": 0.438,
+      "argmax_agrees": true,
+      "answer": "billing"
+    },
+    "urgent": {
+      "type": "noul",
+      "prompt_len": 113,
+      "descriptors": 196357,
+      "fp32": {"combined": [4.120733, 2.495281], "probabilities": [0.835546, 0.164454]},
+      "w8a8_torch": {"combined": [4.225687, 2.498757],
+                     "probabilities": [0.849019, 0.150981]},
+      "w8a8_golden": {"combined": [4.198356, 2.594574],
+                      "probabilities": [0.832546, 0.167454],
+                      "code": [3.138698, 2.119495], "pointer": [1.059657, 0.475079]},
+      "golden_minus_fp32_max": 0.0993,
+      "golden_minus_w8a8_torch_max": 0.0958,
+      "argmax_agrees": true,
+      "answer": "noul"
+    },
+    "severity": {
+      "type": "score",
+      "prompt_len": 111,
+      "descriptors": 192901,
+      "fp32": {"combined": [3.140245, 4.126001, 4.289576],
+               "probabilities": [0.146286, 0.392023, 0.461691]},
+      "w8a8_torch": {"combined": [3.259078, 4.084094, 4.078635],
+                     "probabilities": [0.180134, 0.411052, 0.408814]},
+      "w8a8_golden": {"combined": [3.376575, 4.052941, 4.104018],
+                      "probabilities": [0.198551, 0.390493, 0.410956],
+                      "code": [2.358776, 2.582205, 2.519903],
+                      "pointer": [1.017799, 1.470736, 1.584114]},
+      "golden_minus_fp32_max": 0.236,
+      "golden_minus_w8a8_torch_max": 0.117,
+      "argmax_agrees": true,
+      "answer": "high",
+      "score_fp32": 1.31540,
+      "score_golden": 1.21241
+    }
+  }
+}
