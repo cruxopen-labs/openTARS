@@ -184,6 +184,50 @@ positions (122 / 113 / 111 tokens), logits within 2e-6 and probabilities within 
 golden model (the descriptors the board runs) keep every argmax, at most 0.25 off FP32
 ([`step2_golden_readout.json`](docs/vlx_decide_2b/step2_golden_readout.json)).
 
+**Accuracy: W8A8 against FP32.** The benchmarks publish no data, so `tools/vlx_accuracy.py generate
+--n 240 --seed 20261211` builds a seeded set from the official contract instead: 104 choice questions
+(2 to 20 options), 68 noul and 68 score questions over JSON states of the kinds the model reads
+(support tickets, UI elements, robot candidates, forms), 122 to 273 tokens per prompt. `evaluate` runs
+the FP32 reference and the W8A8 fake-quant reference on all 240 and replays the **golden model** (the
+real descriptor stream) on the first 12:
+
+| | Questions | Same answer as FP32 | KL (mean / max) | Max logit gap |
+|---|---|---|---|---|
+| choice (6.8 options average) | 104 | 97.1% | 0.0091 / 0.093 | 1.31 |
+| noul | 68 | 92.7% | 0.0086 / 0.054 | 0.79 |
+| score (3 to 5 levels) | 68 | 97.1% | 0.0077 / 0.041 | 0.78 |
+| all | 240 | **95.8%** | 0.0086 / 0.093 | 1.31 |
+
+The numbers move with the answer, not just the argmax: P(true) for noul is off by 0.040 on average
+and a score by 0.062 of its 0 to 10 scale (worst 0.33). The confidence/agreement gap (max probability
+against whether W8A8 kept FP32's answer) is 0.14 on choice, 0.15 on noul and 0.39 on score questions —
+score levels are confident near-ties, so a small logit shift flips them more often than its
+probability suggests. The golden model keeps the W8A8 reference's answer on all 12 replayed questions
+and FP32's on 11 (`docs/vlx_decide_2b/step4_accuracy.json` has every row).
+
+**On the board (2026-12-11).** `tools/export_kv260.py --noncausal --T 320` writes a 1457 MiB image
+(`mem_bytes` 1458 MiB, 729 hugepages), 33.8 MiB of DeltaNet recurrence tables and 21.3 MiB of prompt
+bodies; all 320 prompt lengths assemble byte-identically to a direct pass. `sudo ./run.sh vlx2b
+selftest` loads the image in 5 s and then replays the export's `expected.json`: every final-norm row
+of the three sample questions comes back **bit for bit**, the readout logits within 5e-6 (the host's
+FP32 matmul, whose last bits follow the CPU's BLAS) and the answers identical. One question is one
+run, all 24 layers and the whole prompt in a single queue:
+
+| Question | Prompt | Descriptors | Cycles | Time |
+|---|---|---|---|---|
+| score, 3 levels | 111 | 192k | 1.15 G | 11.6 s |
+| noul | 113 | 196k | 1.18 G | 11.9 s |
+| choice, 3 options | 122 | 212k | 1.27 G | 12.8 s |
+| choice, 18 options | 241 | 444k | 2.56 G | 25.9 s |
+
+The answers are the model's: `billing` at p 0.9974, P(urgent) 0.16745, severity score 1.2124 — exactly
+the golden model's numbers. `sudo ./run.sh vlx2b decide --json request.json` answers a whole request
+(state plus any number of questions) in one process. The verilated core writes the same bytes as the
+golden model for the small config at P = 5 and P = 24 (`test_noncausal_pass_on_the_rtl`), and the real
+2B's first four layers do too at P = 16 — every byte of the 259 MB image's DDR, in 300 M cycles and
+66 minutes of Verilator (`TM_SLOW_RTL=1 TM_VLX_LAYERS=4 ... -k real_2b`; the 24 layers would be
+~1.8 G cycles there, about 6.6 h).
+
 ## Version history
 
 Hardware iterations, including simulation-only attempts marked below. Board measurements use a
@@ -272,13 +316,13 @@ To try it: `python tools/export_kv260.py --mtp --out deploy/kv260/data_mtp`, the
 | `rtl/` | the core (SystemVerilog; FPGA changes under `` `ifdef TM_FPGA ``) and the KV260 top (`tm_kv260.sv`: AXI-Lite, 4-port 128 B read bridge, page table) |
 | `tests/`, `sim/` | RTL vs golden regressions (Verilator), random queue fuzz, board-like memory model |
 | `fpga/kv260/` | Vivado block design and build (`build.tcl`), device-tree overlay, packaging |
-| `deploy/kv260/` | board software (Kria Ubuntu 22.04): `run.sh` (model as its first argument), `setup.sh`, chat, selftest, profiler, and the vision path `sw/vit_tower.py` (image in, visual tokens out) / `sw/vit_chat.py` (`run.sh vit`) (README in Chinese) |
+| `deploy/kv260/` | board software (Kria Ubuntu 22.04): `run.sh` (model as its first argument), `setup.sh`, chat, selftest, profiler, the vision path `sw/vit_tower.py` (image in, visual tokens out) / `sw/vit_chat.py` (`run.sh vit`) and the decision runtime `sw/vlx_decide.py` (`run.sh vlx2b`, README in Chinese) |
 | `tools/export_kv260.py` | builds the board's model image from the Hugging Face checkpoint (not in git: ~1.5 GB) |
 | `tools/prep_vision_kv260.py` | builds the board's vision program for one image (118 MiB: weights, buffers, the image's patches and tables) and the golden tokens to compare against |
 | `docs/tars_kv260_history.html` | the project log: ASIC start, FPGA port, every version, lessons (Chinese) |
 | `docs/gemma3_1b/`, `docs/gemma4_w4/`, `docs/fp16_state_v34/`, `docs/profiling_v33/` | reports with the board logs (Chinese) |
 | `docs/qwen_vit/` | the vision tower: interface, lowering, cost, the KV260 profile, the measurements on the board |
-| `docs/vlx_decide_2b/` | VLX-Decide-1.0-2B: the plan and status, the official runtime's FP32 reference (`step1_reference.json`) and the golden readout of the sample questions (`step2_golden_readout.json`) |
+| `docs/vlx_decide_2b/` | VLX-Decide-1.0-2B: the plan and status, the official runtime's FP32 reference (`step1_reference.json`), the golden readout of the sample questions (`step2_golden_readout.json`) and the 240-question W8A8/FP32/golden run (`step4_accuracy.json`) |
 
 Quick start on the board: export the model data on a PC (`python tools/export_kv260.py --ckpt <Qwen3.5-0.8B>`),
 copy `deploy/kv260/` to the KV260, then `sudo ./setup.sh && sudo ./run.sh`. For an image, also export the

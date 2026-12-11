@@ -32,7 +32,9 @@ Writes into --out:
   tokenizer.json   (and the chat template's prefix / suffix in the manifest)
   expected.json    the golden model run through the same runtime (tars_board.Qwen on the Golden
                    backend), token by token: each step's argmax and the SHA-256 of its logits.
-                   The board must reproduce these bits exactly.
+                   The board must reproduce these bits exactly. With --noncausal: three sample
+                   questions as deploy/kv260/sw/vlx_decide.py answers them, with the SHA-256 of their
+                   final-norm rows and the readout, for `vlx_decide.py selftest`.
   selftest/        small random programs (the RTL regression's generator) with the golden
                    model's results, for a quick check of the hardware path
 """
@@ -321,6 +323,8 @@ def export(args) -> None:
     if nc:
         export_noncausal(low, out, args.T)
         check_noncausal(low, out, args.T)
+        del low                                       # the golden model's copy of the image needs the room
+        vlx_selftest(out)
         return
     export_chunks(low, out, args.T)
     if args.mtp:
@@ -398,6 +402,49 @@ def check_noncausal(low, out: Path, T: int) -> None:
                     break
             raise AssertionError(f"P={P}: the assembled queue differs from a direct pass: {what}")
     print(f"noncausal: {T} prompt lengths assemble byte-identically", flush=True)
+
+
+def vlx_selftest(out: Path) -> None:
+    """The golden model's run of three sample questions, written to expected.json: the final-norm rows
+    (a SHA-256) and the readout the board must reproduce byte for byte. The board's selftest replays
+    this file through deploy/kv260/sw/vlx_decide.py, so it checks the queue assembly, the embeddings,
+    the core and the readout of the shipped image in one go."""
+    import tars_board as B
+    import vlx_decide as V
+    os.environ.setdefault("TM_GEMV_ONLY", "1")        # the board's core: no array
+    dev = B.Golden(mem=B.manifest_mem(out))
+    model = V.Vlx(dev, out, log=lambda *a, **k: None)
+    cases = []
+    for key, question in VLX_CHECKS["questions"].items():
+        q = V.normalize_question(question)
+        ids, last, _ = V.prepare(model.tok, model.m, VLX_CHECKS["state"], q.rendered)
+        t = time.time()
+        h, _ = model.rows(ids, last)
+        answer, r = V.decide(model.readout, q, h, last)
+        cases.append(dict(id=key, state=VLX_CHECKS["state"], question=question, prompt_len=len(ids),
+                          option_last_pos=list(last),
+                          descriptors=len(model.queue(len(ids))) // 64,
+                          rows_sha256=hashlib.sha256(h[last].tobytes()
+                                                     + h[-1].tobytes()).hexdigest(),
+                          logits={k: [float(v) for v in r[k]] for k in ("code", "pointer", "total")},
+                          answer=answer))
+        print(f"  selftest {key}: {len(ids)} tokens, {answer['type']} "
+              f"({time.time() - t:.0f} s on the golden model)", flush=True)
+    (out / "expected.json").write_text(json.dumps({"questions": cases}, indent=1, ensure_ascii=False))
+    print(f"expected.json: {len(cases)} questions", flush=True)
+
+
+VLX_CHECKS = {
+    "state": {"user_message": "I was charged twice for my April subscription.", "account_tier": "pro"},
+    "questions": {
+        "route": {"type": "choice", "instructions": "Select the right support queue.",
+                  "criteria": {"billing": "Billing & refunds", "technical": "Technical support",
+                               "sales": "Account upgrades"}},
+        "urgent": {"type": "noul", "instructions": "Does this ticket require urgent escalation?"},
+        "severity": {"type": "score", "instructions": "Rate the issue severity.",
+                     "criteria": ["low", "medium", "high"]},
+    },
+}
 
 
 def export_spec(low, out: Path, T: int) -> None:
@@ -545,6 +592,8 @@ def main() -> int:
     ap.add_argument("--wbits", type=int, choices=(8, 4), default=8,
                     help="linear weight bits: 8 = W8A8 (default), 4 = group-128 W4A16 (firmware v4.0)")
     ap.add_argument("--check-only", action="store_true")
+    ap.add_argument("--vlx-selftest", action="store_true",
+                    help="only write expected.json for a --noncausal export (re-runs the golden model)")
     ap.add_argument("--chunks-only", action="store_true")
     ap.add_argument("--mtp", action="store_true", help="Qwen3.5: the MTP head and the speculative queues")
     ap.add_argument("--noncausal", action="store_true",
@@ -555,6 +604,9 @@ def main() -> int:
                          "changes outputs and measured slower on the KV260")
     args = ap.parse_args()
     out = Path(args.out)
+    if args.vlx_selftest:
+        vlx_selftest(out)
+        return 0
     if args.chunks_only:
         chunks_only(args)
         return 0

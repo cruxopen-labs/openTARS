@@ -63,18 +63,66 @@ within 2e-6 of `step1_reference.json` and the probabilities within 6e-7; the ans
 
 ## Step 4: accuracy (golden model)
 
-- [ ] W8A8 vs FP32 on >= 200 text questions from DI / MADI: argmax agreement (target >= 95%), KL, ECE
+- [x] W8A8 vs FP32 on >= 200 text questions from DI / MADI: argmax agreement (target >= 95%), KL, ECE
+
+The benchmarks ship no data, so `tools/vlx_accuracy.py generate --n 240 --seed 20261211` builds the
+question set from the official contract instead: choice questions with 2..20 options, noul and 3..5
+level score questions over JSON states of the kinds the model reads (support tickets, UI elements,
+robot candidates, forms), 104 / 68 / 68 questions, prompt lengths 122..273 tokens.
+
+`tools/vlx_accuracy.py evaluate --out docs/vlx_decide_2b/step4_accuracy.json --golden 12` (about 3 h:
+23 s per question for the two numpy references, ~10 min for each golden replay):
+
+| kind | questions | same answer as FP32 | KL mean / max | max logit gap | ECE |
+|---|---|---|---|---|---|
+| choice (6.8 options avg) | 104 | 97.1% | 0.0091 / 0.093 | 1.31 | 0.143 |
+| noul | 68 | 92.7% | 0.0086 / 0.054 | 0.79 | 0.150 |
+| score (3..5 levels) | 68 | 97.1% | 0.0077 / 0.041 | 0.78 | 0.386 |
+| all | 240 | **95.8%** | 0.0086 / 0.093 | 1.31 | 0.208 |
+
+- probabilities move with the answer: P(true) for noul off by 0.040 on average, a score by 0.062 of its
+  0..10 scale (worst 0.33)
+- the golden model (the descriptors the board runs) keeps the W8A8 reference's answer on all 12
+  replayed questions and FP32's on 11 (one choice question is a near-tie in the reference as well)
+- ECE here is max probability against keeping FP32's answer, i.e. how much of the quantization
+  disagreement sits in confident questions; score levels are confident near-ties, hence the 0.386
 
 ## Step 5: RTL simulation
 
-- [ ] Small config and real 2B with P=16: every DDR byte equals the golden model's
-- [ ] `tests/test_vlx_decide.py` (noncausal mask, K split, readout)
+- [x] Small config and real 2B with P=16: every DDR byte equals the golden model's
+- [x] `tests/test_vlx_decide.py` (noncausal mask, K split, readout)
+
+`tests/test_vlx_decide.py::test_noncausal_pass_on_the_rtl` runs the small config (4 layers LA LA LA FA,
+I = 4608 so the down projection splits) through the verilated core in the board's shape (R=8, C=2,
+VG=1, GEMV only) at P = 5 and P = 24: the RTL writes the golden model's bytes, all 7079 descriptors of
+the P=24 pass included. The verilated core manages ~70 k cycles/s on 8 threads (31.1 M cycles in 443 s
+for that pass).
+
+`test_the_real_2b_noncausal_pass_on_the_rtl` (needs `TM_SLOW_RTL=1` and the checkpoint) runs the real
+weights on the image the board runs, at P = 16: **every byte of that image's DDR matches the golden
+model** (259 MB, 300 M cycles, 66 min of Verilator at ~76 k cycles/s). All 24 layers would need
+~1.8 G cycles (~6.6 h), so `TM_VLX_LAYERS=4` runs the checkpoint's first four layers — same ops, same
+widths, K split included. Note the tb drives a single core (R = 8, C = 2 → 16 MACs/cycle) while the
+board splits each GEMV into 4-row passes (`tm_kv260`, 512 MACs/cycle), so simulated cycles are ~32×
+the board's for the same work.
 
 ## Step 6: export and run on the board (text)
 
-- [ ] `export_kv260.py --ckpt ... --out deploy/kv260/data_vlx2b`
-- [ ] `run.sh`: add vlx2b; add `sw/vlx_decide.py` (JSON in, decision out)
-- [ ] scp.exe to the board; selftest bit-exact; record latency (estimate 15-75 s for 100-300 tokens)
+- [x] `export_kv260.py --ckpt ... --out deploy/kv260/data_vlx2b`
+- [x] `run.sh`: add vlx2b; add `sw/vlx_decide.py` (JSON in, decision out)
+- [x] scp.exe to the board; selftest bit-exact; record latency (estimate 15-75 s for 100-300 tokens)
+
+`--noncausal --T 320` (the question set reaches 273 tokens): image 1457 MiB, `mem_bytes` 1458 MiB,
+recurrence tables 33.8 MiB (18 LA layers), prompt bodies 21.3 MiB (320 lengths), and all 320 lengths
+assemble byte-identically to a direct single pass. `expected.json` holds three sample questions as the
+runtime answers them on the golden model: the SHA-256 of their final-norm rows and their logits.
+
+On the board (2026-12-11): `sudo ./run.sh vlx2b selftest` loads the image in 5 s and reproduces every
+row bit for bit, logits within 5e-6 (the host's FP32 matmul, its last bits follow the CPU's BLAS) and
+the same answers. One question is **one run**: 111 tokens 1.15 G cycles / 11.6 s, 113 tokens 1.18 G /
+11.9 s, 122 tokens 1.27 G / 12.8 s, and an 18-option 241-token question 2.56 G cycles / 25.9 s. The
+answers match the golden model's exactly (route `billing` p 0.9974, urgent p(true) 0.16745, severity
+score 1.2124).
 
 ## Step 7: vision
 

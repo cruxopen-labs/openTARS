@@ -6,12 +6,16 @@ cfg with `linear_attention` x 3 then `full_attention`, repeated -- see docs/vlx_
 """
 from __future__ import annotations
 
+import os
+from pathlib import Path
+
 import numpy as np
 import pytest
 
 from tars_mini import contract as C
 from tars_mini import llm as L
 from tars_mini import qwen_ref as Q
+from tars_mini import rtlsim
 from tars_mini.golden import Machine
 
 F32 = np.float32
@@ -216,6 +220,85 @@ def test_hidden_rows_read_back():
     assert np.array_equal(h_last, y[P - 1])
     assert np.array_equal(h_opts[0], y[0]) and np.array_equal(h_opts[1], y[3])
     assert (h_opts[2] == 0).all(), "a missing option position reads as a zero row"
+
+
+# ---------------------------------------------------------------------- on the RTL
+def _both(ddr: bytes, q: int, n: int, stall: int = 0, lat: int = 2):
+    """The board's array shape (R=8, C=2, VG=1, no array: GEMV only) on the RTL and the golden model
+    from the same image: the same end status and every DDR byte."""
+    from tars_mini import rtlsim
+    g = Machine(bytearray(ddr), gemv_only=True)
+    st = g.run_queue(q, n)
+    assert st.done and st.err_code == 0, st
+    r = rtlsim.run_core(bytes(ddr), q, n, R=8, C=2, stall=stall, lat=lat, max_cycles=500_000_000,
+                        params={"VG": 1, "NB": 4, "OT": 64})
+    assert (r.done, r.err_code, r.op_idx) == (st.done, st.err_code, st.op_idx), \
+        f"rtl {(r.done, r.err_code, r.op_idx)} golden {(st.done, st.err_code, st.op_idx)}"
+    if r.ddr != g.ddr:
+        a, b = np.frombuffer(bytes(r.ddr), np.uint8), np.frombuffer(bytes(g.ddr), np.uint8)
+        d = np.nonzero(a != b)[0]
+        raise AssertionError(f"{len(d)} DDR bytes differ; first at {d[0]:#x}")
+    return st, r
+
+
+@pytest.mark.skipif(not rtlsim.have_verilator(), reason="needs Verilator")
+@pytest.mark.parametrize("P", [5, 24])
+def test_noncausal_pass_on_the_rtl(P):
+    """One noncausal pass (the DeltaNet recurrence, the row mask, the mask-free softmax, the K-split
+    down projection) on the verilated core in the board's shape: the RTL writes exactly the golden
+    model's bytes, from the recurrence states to the final-norm rows."""
+    cfg = _cfg()                                        # 4 layers LA LA LA FA, I = 4608
+    w = Q.random_weights(cfg, seed=42)
+    T = 24
+    low = _lower(cfg, w, T)
+    low.input(Q.random_inputs(cfg, T, seed=100 + P), 0)
+    low.chunk(0, P)
+    ddr, q, n = low.p.build()
+    st, r = _both(ddr, q, n)
+    assert r.cycles > 0
+
+
+CKPT_2B = Path("<home>/models/VLX-Decide-1.0-2B")
+SLOW = os.environ.get("TM_SLOW_RTL") == "1"
+
+
+@pytest.mark.skipif(not rtlsim.have_verilator() or not CKPT_2B.exists() or not SLOW,
+                   reason="needs Verilator, the 4.5 GB checkpoint and TM_SLOW_RTL=1 (hours)")
+def test_the_real_2b_noncausal_pass_on_the_rtl(tmp_path):
+    """The real 2B backbone for a 16-token prompt on the verilated core, on the image the board would
+    run: every DDR byte equals the golden model's (the same descriptors, so the board is bit-exact to
+    the golden model too). TM_VLX_LAYERS=4 runs the checkpoint's first four layers instead of all 24:
+    the verilated core manages ~76 k cycles/s here and four layers at P = 16 take 300 M cycles (66 min),
+    so all 24 would take ~1.8 G cycles (~6.6 h); four layers cover the same ops at the same widths
+    (K split included)."""
+    from tars_mini import rtlsim
+    n_layers = int(os.environ.get("TM_VLX_LAYERS", "24"))
+    cfg = Q.make_config(Q.CFG_2B, Q.LAYERS_08B[:n_layers], vocab=Q.VOCAB_08B)
+    w = Q.load_weights(CKPT_2B, cfg, embed=True)
+    P = T = 16
+    low = L.QwenLowering(cfg, w, max_tokens=T, ddr_bytes=2 << 30, head=False, queue_cap=1 << 18,
+                         scratch_bytes=L.min_scratch_bytes(cfg, T, noncausal=True),
+                         keep_layers=False, noncausal=True)
+    ids = np.arange(1000, 1000 + P)
+    low.input(w["embed_tokens.weight"][ids], 0)
+    low.chunk(0, P)
+    ddr, q, n = low.p.build()
+    img_bytes = bytes(ddr[:q + 64 * n])               # the image up to the queue, not the whole space
+    del low, ddr, w                                   # (the golden and the simulator need the room)
+    img, out = tmp_path / "img.bin", tmp_path / "out.bin"
+    img.write_bytes(img_bytes)
+    golden = Machine(bytearray(img_bytes), gemv_only=True)
+    st = golden.run_queue(q, n)
+    assert st.done and st.err_code == 0, st
+    r = rtlsim.run_core(img, q, n, R=8, C=2, params={"VG": 1, "NB": 4, "OT": 64}, stall=0, lat=2,
+                        max_cycles=4_000_000_000, out_path=out, log_path=tmp_path / "sim.log")
+    assert (r.done, r.err_code, r.op_idx) == (st.done, st.err_code, st.op_idx)
+    got = np.memmap(out, np.uint8, "r")
+    want = np.frombuffer(bytes(golden.ddr), np.uint8)
+    step = 1 << 24
+    for i in range(0, want.size, step):
+        assert np.array_equal(got[i:i + step], want[i:i + step]), f"DDR differs at {i:#x}"
+    del got
 
 
 # ---------------------------------------------------------------------- the scratch bound

@@ -17,12 +17,19 @@ offsets the option index needs.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import sys
+import time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 import numpy as np
+
+HERE = Path(__file__).resolve().parent
+if (HERE.parent / "pylib").is_dir():                 # the bundled wheels (setup.sh), ahead of the system's
+    sys.path.insert(0, str(HERE.parent / "pylib"))
 
 FORMAT_ID = "vlx-decide-code-readout-v1"
 MAX_OPTIONS = 255
@@ -298,3 +305,198 @@ def load_tokenizer(root: str | Path):
     """The export's ``tokenizer.json`` as a fast tokenizer (ids and character offsets, no transformers)."""
     from tokenizers import Tokenizer
     return Tokenizer.from_file(str(Path(root) / "tokenizer.json"))
+
+
+def same_answer(got: Mapping[str, Any], want: Mapping[str, Any], tol: float = 1e-4) -> bool:
+    """Two answers agree: the same kind and the same decision (a code, a probability or a score)."""
+    if got.get("type") != want.get("type"):
+        return False
+    kind = got["type"]
+    if kind == "noul":
+        return abs(float(got["noul"]) - float(want["noul"])) < tol
+    if kind == "score":
+        return abs(float(got["score"]) - float(want["score"])) < tol
+    return got.get("choice") == want.get("choice")
+
+
+# ------------------------------------------------------------------- on the device
+
+
+class Vlx:
+    """VLX-Decide on the core: the image (the 24-layer weights, the buffers, the states), one
+    recurrence table per DeltaNet layer and one queue body per prompt length. One prompt is one run.
+
+    The queue for P tokens is the P body with the first 6 * nv * P descriptors of each LA layer's
+    table spliced in at the exported positions -- what the export checks byte for byte against a
+    direct single pass. The host does the embedding lookup and the readout; the core everything in
+    between, and its final-norm rows come back through ``y_off``.
+    """
+
+    def __init__(self, dev, data: str | Path, log=print):
+        self.dev, self.d, self.log = dev, Path(data), log
+        m = self.m = json.loads((self.d / "manifest.json").read_text())
+        if not m.get("noncausal"):
+            raise RuntimeError(f"{self.d}: not a VLX-Decide export (no noncausal pass)")
+        img = self.d / "image.bin"
+        size = img.stat().st_size
+        if size != m["image_bytes"]:
+            raise RuntimeError(f"{img}: {size} bytes, the manifest says {m['image_bytes']}")
+        need = max(size, int(m.get("mem_bytes", size)))
+        if len(dev.mem) < need:
+            raise RuntimeError(f"device buffer is {len(dev.mem) >> 20} MiB, export needs {need >> 20} MiB")
+        t = time.time()
+        with open(img, "rb") as f:                     # straight into the device buffer
+            mv = memoryview(dev.mem)
+            pos = 0
+            while pos < size:
+                k = f.readinto(mv[pos:min(size, pos + (64 << 20))])
+                if not k:
+                    raise IOError("short read of image.bin")
+                pos += k
+                log(f"\r  loading weights {pos >> 20} / {size >> 20} MiB", end="")
+        log("")
+        dev.mem[size:] = 0
+        dev.to_dev(0, len(dev.mem))
+        self.T, self.H = int(m["max_tokens"]), int(m["hidden"])
+        self.state_end = int(m["state_end"])
+        self.embed = np.memmap(self.d / "embed_bf16.bin", np.uint16, "r", shape=(int(m["vocab"]), self.H))
+        self.readout = load_readout(self.d)
+        self.tok = load_tokenizer(self.d)
+        self.rec = np.memmap(self.d / "queues_rec.bin", np.uint8, "r")
+        self.bodies = np.memmap(self.d / "queues_p.bin", np.uint8, "r")
+        self.plan = {int(P): (int(off), int(cnt), [int(s) for s in sp])
+                     for P, off, cnt, *sp in m["prompts"]["plan"]}
+        self.per = int(m["prompts"]["rec_per_tok"])
+        log(f"  ready in {time.time() - t:.0f} s ({size >> 20} MiB image, {self.T} positions, "
+            f"{len(self.plan)} prompt lengths)")
+
+    def queue(self, P: int) -> bytes:
+        """The queue for a P-token prompt: its body with each LA layer's recurrence prefix spliced in."""
+        if P not in self.plan:
+            raise ValueError(f"this export holds prompt lengths 1..{self.T}, not {P}")
+        off, cnt, splits = self.plan[P]
+        body = self.bodies[off:off + 64 * cnt]
+        out, prev = bytearray(), 0
+        for li, sp in enumerate(splits):
+            out += body[64 * prev:64 * sp].tobytes()
+            ro = int(self.m["rec"][li][0])
+            out += self.rec[ro:ro + 64 * self.per * P].tobytes()
+            prev = sp
+        out += body[64 * prev:].tobytes()
+        return bytes(out)
+
+    def _embeddings(self, ids: Sequence[int]) -> None:
+        """Input rows 0..P-1 from the bf16 embedding table (exact in fp32), as tars_board.Qwen does."""
+        for t, token in enumerate(ids):
+            x = (self.embed[token].astype(np.uint32) << 16).view(np.float32)
+            a = self.m["x0_off"] + t * self.m["x0_ld"]
+            self.dev.mem[a:a + 4 * self.H] = np.frombuffer(x.tobytes(), np.uint8)
+            self.dev.to_dev(a, 4 * self.H)
+
+    def rows(self, ids: Sequence[int], positions: Sequence[int]) -> tuple[np.ndarray, int]:
+        """Run one prompt and return ``([P, H] rows, cycles)``: the last row and ``positions`` filled
+        with the read-back final-norm rows, zeros elsewhere."""
+        P = len(ids)
+        if P > self.T:
+            raise ValueError(f"prompt is {P} tokens, the export holds {self.T}")
+        queue = self.queue(P)
+        self.dev.mem[:self.state_end] = 0                  # the previous prompt's states
+        self.dev.to_dev(0, self.state_end)
+        self._embeddings(ids)
+        q, cap, cycles = self.m["qbase"], int(self.m["queue_cap"]), 0
+        n = len(queue) // 64
+        for s in range(0, n, cap):
+            k = min(cap, n - s)
+            self.dev.mem[q:q + 64 * k] = np.frombuffer(queue[64 * s:64 * (s + k)], np.uint8)
+            self.dev.to_dev(q, 64 * k)
+            done, err, op, cyc = self.dev.run(q, k, timeout=1800.0)
+            if not done or err:
+                raise RuntimeError(f"the core stopped at descriptor {s + op} with error "
+                                   f"{err} (see tars_board.ERRORS)")
+            cycles += cyc
+        y, ld = int(self.m["y_off"]), int(self.m["y_ld"])
+        h = np.zeros((P, self.H), np.float32)
+        for t in sorted({P - 1, *(p for p in positions if p >= 0)}):
+            a = y + t * ld
+            self.dev.from_dev(a, 4 * self.H)
+            h[t] = self.dev.mem[a:a + 4 * self.H].view(np.float32)
+        return h, cycles
+
+    def ask(self, state: Any, question: Any) -> dict[str, Any]:
+        """The answer to one question (a dict) with the readout behind it in ``logits``."""
+        q = question if isinstance(question, Question) else normalize_question(question)
+        ids, last, _ = prepare(self.tok, self.m, state, q.rendered)
+        t = time.time()
+        h, cycles = self.rows(ids, last)
+        answer, r = decide(self.readout, q, h, last)
+        answer["prompt_tokens"] = len(ids)
+        answer["cycles"] = cycles
+        answer["seconds"] = round(time.time() - t, 2)
+        answer["logits"] = {k: [float(v) for v in r[k]] for k in ("code", "pointer", "total")}
+        return answer
+
+    def selftest(self, expected: str | Path | None = None) -> bool:
+        """Every question of the export's expected.json: the same final-norm rows, byte for byte, and
+        the same answer."""
+        path = Path(expected) if expected else self.d / "expected.json"
+        cases = json.loads(path.read_text())
+        ok = True
+        for case in cases.get("questions", []):
+            q = normalize_question(case["question"])
+            ids, last, _ = prepare(self.tok, self.m, case["state"], q.rendered)
+            assert len(ids) == case["prompt_len"], (len(ids), case["prompt_len"])
+            t = time.time()
+            h, cycles = self.rows(ids, last)
+            secs = time.time() - t
+            digest = hashlib.sha256(h[last].tobytes() + h[-1].tobytes()).hexdigest()
+            rows_ok = digest == case["rows_sha256"]
+            answer, r = decide(self.readout, q, h, last)
+            want = np.asarray(case["logits"]["total"], np.float64)
+            got = np.asarray(r["total"], np.float64)
+            dmax = float(np.abs(got - want).max()) if got.shape == want.shape else float("inf")
+            logs_ok = dmax < 1e-4              # FP32 matmul: the last bits follow the CPU's BLAS
+            same = same_answer(answer, case["answer"])
+            ok &= rows_ok and logs_ok and same
+            print(f"  {case['id']}: {len(ids)} tokens, {cycles} cycles in {secs:.1f} s, rows "
+                  f"{'identical' if rows_ok else 'DIFFER'}, logits max |d| {dmax:.2e}, "
+                  f"answer {'identical' if same else 'DIFFER'} -> {answer['type']}", flush=True)
+        print(f"selftest {'PASSED' if ok else 'FAILED'}")
+        return ok
+
+
+# ------------------------------------------------------------------------- the command line
+
+
+def request(model: "Vlx", req: Mapping[str, Any]) -> dict[str, Any]:
+    """Every answer of a request: ``{state, questions: {key: question}}`` or ``{state, question}``."""
+    if "questions" in req:
+        return {k: model.ask(req.get("state"), v) for k, v in req["questions"].items()}
+    return {"answer": model.ask(req.get("state"), req["question"])}
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    import argparse
+    import os
+    import tars_board as B
+    ap = argparse.ArgumentParser(description="VLX-Decide-1.0-2B on the KV260: JSON in, decision out.")
+    ap.add_argument("--data", default=str(HERE.parent / "data_vlx2b"))
+    ap.add_argument("--backend", default=os.environ.get("TARS_BACKEND", ""),
+                    choices=["", "fpga", "golden"], help="golden: the PC's golden model")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    d = sub.add_parser("decide", help="answer the questions of a request")
+    d.add_argument("--json", default=None, help="the request file (default: standard input)")
+    s = sub.add_parser("selftest", help="every question of expected.json, rows byte for byte")
+    s.add_argument("--expected", default=None, help="default: in --data")
+    args = ap.parse_args(argv)
+    mb = B.manifest_mem(args.data)
+    dev = B.Golden(mem=mb) if args.backend == "golden" else B.Fpga(mem_bytes=mb)
+    model = Vlx(dev, args.data)
+    if args.cmd == "selftest":
+        return 0 if model.selftest(args.expected) else 1
+    text = Path(args.json).read_text() if args.json else sys.stdin.read()
+    print(json.dumps(request(model, json.loads(text)), ensure_ascii=False, indent=1))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
