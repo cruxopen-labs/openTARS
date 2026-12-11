@@ -126,9 +126,37 @@ score 1.2124).
 
 ## Step 7: vision
 
-- [ ] `qwen_vit.py` parameterized to 24 x 1024, out 2048
-- [ ] mrope 3D positions for image tokens ([11,11,10] interleaved, tables from the host)
-- [ ] 256x256 image (64 visual tokens), tower estimate ~10 s
+- [x] `qwen_vit.py` parameterized to 24 x 1024, out 2048
+- [x] mrope 3D positions for image tokens ([11,11,10] interleaved, tables from the host)
+- [x] 256x256 image (64 visual tokens), tower estimate ~10 s
+
+The tower needed no new parameterization: `vision_config(path)` already reads a checkpoint's
+`vision_config` (24 blocks, 1024 wide, 16 heads x 64, MLP 4096, merger 4096 -> 2048) and
+`load_vision` now also accepts the tower filed as plain `visual.*` (VLX) as well as `model.visual.*`
+(the chat models). One layout bug came out of trying it: the per-image scratch region holds the
+GEMMs' 24-bit row-scale rows, so it has to sit *below* the weights — the 0.8B tower's ~100 MB of
+weights hid that, the 2B's 258 MB do not (srow 0x147a1900 exceeded 256 MiB).
+
+- `test_the_2b_tower_serves_a_256_image_in_64_tokens`: 256x256 is one 16x16 grid = 256 patches = **64
+  visual tokens**; the program is 344 MiB of DDR (258 MiB of weights) and 2360 descriptors
+- `test_the_2b_tower_matches_the_w8a8_reference`: its tokens match the W8A8 emulation of the
+  transformers tower (first block within 5e-3 of its scale, merged tokens within 4x the emulation's
+  own 1e-7-sensitivity floor) and track fp32 as closely as the emulation does (rms 0.019 vs 0.020)
+- cost: the 0.8B tower does the same 256 patches in 289 M cycles on the board (2.89 s, ~24 G MACs at
+  ~83 MACs/cycle); the 2B's ~82 G MACs are 3.4x that, so **~10 s**, in line with the estimate
+
+M-RoPE: `qwen_ref.mrope_table(cfg, position_ids)` builds the [T, rot] cos|sin table the backbone uses.
+Qwen3.5 interleaves the axes in the frequency index — H takes frequencies 1, 4, 7, ... and W 2, 5, 8,
+... of the 32 pairs at rot = 64, the rest is temporal — and `QwenLowering.chunk(..., rope=table)`
+swaps the table in for a prompt whose positions are not 0..T-1 (it lives with the weights, so the
+export's layout is unchanged when absent). Verified two ways: against
+`Qwen3_5TextRotaryEmbedding` (1e-5) and end to end on a prompt with image positions, where the golden
+model lands within 1e-3 of the reference while the same program with the plain table is 0.24% off. A
+text prompt's table is bit-identical to the plain one (`test_mrope_table_is_the_plain_table...`).
+
+Not done: the board. An image request needs its prompt body built for that request's M-RoPE
+positions, and the export ships one body per prompt length with text positions, so an image request
+would have to build its queue on the board (numpy there, no `tars_mini`) or export a second body set.
 
 ## Step 8: documentation
 

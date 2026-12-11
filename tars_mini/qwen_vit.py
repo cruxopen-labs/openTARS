@@ -87,7 +87,8 @@ def random_vision(cfg, seed: int = 0) -> dict[str, np.ndarray]:
 
 def load_vision(path: str) -> dict[str, np.ndarray]:
     """A checkpoint's vision tower as fp32 under the model's own names (patch_embed.*, blocks.*,
-    merger.*, pos_embed.weight); every parameter must be present with its shape."""
+    merger.*, pos_embed.weight); every parameter must be present with its shape. The checkpoint may
+    file the tower under `model.visual.*` (the Qwen chat models) or plain `visual.*` (VLX-Decide)."""
     from pathlib import Path
     from safetensors import safe_open
     import torch
@@ -96,9 +97,10 @@ def load_vision(path: str) -> dict[str, np.ndarray]:
     for f in sorted(Path(path).glob("*.safetensors")):
         with safe_open(str(f), framework="pt") as st:
             for k in st.keys():
-                if not k.startswith("model.visual."):
+                pre = next((s for s in ("model.visual.", "visual.") if k.startswith(s)), None)
+                if pre is None:
                     continue
-                name = k[len("model.visual."):]
+                name = k[len(pre):]
                 if name not in shapes:
                     continue
                 t = st.get_tensor(k)
@@ -254,12 +256,15 @@ class VisionLowering:
         assert self.hd % 32 == 0, "the rotary width must be a multiple of 32"
         self.eps = VIT_EPS
         self.p = self.prog = Dev(ddr_bytes=ddr_bytes)
-        self._weights()
-        self._bufs()
+        # the per-image region first: its rows are the GEMMs' scale operands, and those are 24-bit
+        # header fields (256 MiB), so the row-scale buffer has to sit below the weights, not above
         self.scratch0 = self.p.top
         if scratch_bytes is None:                       # patches + pos + rope + the widest quant
             scratch_bytes = 4 * patches_max * (self.K + self.ms2 * self.H + 2 * self.H) + (1 << 20)
         self.scratch_end = self.p.alloc(scratch_bytes) + scratch_bytes
+        self.qs = self.p.alloc(4 * self.P)              # the one row-scale row, reused per GEMM
+        self._weights()
+        self._bufs()
         self.end = self.p.top
 
     # -- weights and buffers
@@ -304,10 +309,9 @@ class VisionLowering:
         self.mbias = p.const(np.concatenate([np.zeros((1, n), F32),
                                             np.full((1, npad - n), MASK_NEG, F32)], axis=1))
         self.zrow = p.const(np.zeros((1, self.H), F32))    # the zero row a copy adds
-        # one INT8 activation buffer and one row-scale row, reused before every GEMM: a per-layer
-        # allocation would grow the program by depth x the activation width
+        # one INT8 activation buffer, reused before every GEMM (its rows are A_OFF, a 32-bit field);
+        # the row-scale row is `self.qs`, allocated below the weights in __init__ (a 24-bit field)
         self.q8 = p.mat(n, max(self.I, self.ms2 * self.H), C.OUT_INT8)
-        self.qs = p.alloc(4 * n)
         self.x = p.mat(n, self.H)                 # the residual stream
         self.h = p.mat(n, self.H)                 # a norm's output
         self.qkv = p.mat(n, 3 * self.H)

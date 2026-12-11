@@ -204,6 +204,76 @@ def test_noncausal_matches_the_w8a8_reference(types, tol, P):
     assert rel < tol, rel
 
 
+def test_mrope_table_is_the_plain_table_for_a_text_prompt():
+    """A text prompt's M-RoPE has all three axes equal, so the table equals the plain one: the same
+    descriptors, byte for byte, with and without the override."""
+    cfg = _cfg_types(["linear_attention", "full_attention"])
+    w = Q.random_weights(cfg, seed=11)
+    T = 12
+    x = Q.random_inputs(cfg, T, seed=3)
+    plain = _lower(cfg, w, T)
+    plain.input(x, 0)
+    plain.chunk(0, T)
+    mrope = _lower(cfg, w, T)
+    mrope.input(x, 0)
+    mrope.chunk(0, T, rope=Q.mrope_table(cfg, np.arange(T)))
+    assert np.array_equal(_golden(plain, x, T), _golden(mrope, x, T))
+    tab = Q.mrope_table(cfg, np.arange(T))
+    rot = tab.shape[1]
+    assert tab.shape == (T, int(cfg.head_dim * cfg.rope_parameters["partial_rotary_factor"]))
+    pos = np.arange(T, dtype=np.float64)[:, None]
+    inv = 1.0 / float(cfg.rope_parameters["rope_theta"]) ** (np.arange(0, rot, 2) / rot)
+    np.testing.assert_allclose(tab[:, :rot // 2], np.cos(pos * inv[None, :]), rtol=0, atol=1e-6)
+    np.testing.assert_allclose(tab[:, rot // 2:], np.sin(pos * inv[None, :]), rtol=0, atol=1e-6)
+
+
+def test_mrope_positions_follow_the_official_rotary():
+    """The interleaved 3-axis layout against `Qwen3_5RotaryEmbedding`: H takes frequencies 1, 4, 7,
+    ... and W takes 2, 5, 8, ..., the rest is temporal (11 + 11 + 10 of the 32 pairs at rot = 64)."""
+    torch = pytest.importorskip("torch")
+    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5TextRotaryEmbedding
+    cfg = _cfg_types(["full_attention"])
+    T = 6
+    pids = np.array([[0, 1, 2, 3, 4, 5], [0, 1, 2, 2, 3, 3], [0, 0, 1, 1, 2, 2]])
+    tab = Q.mrope_table(cfg, pids)
+    rot = tab.shape[1]
+    cos, sin = Qwen3_5TextRotaryEmbedding(config=cfg)(
+        torch.zeros(1, T, cfg.hidden_size), torch.as_tensor(pids)[:, None, :])
+    assert cos.shape == sin.shape == (1, T, rot), cos.shape      # duplicated halves: [f, f]
+    np.testing.assert_allclose(tab[:, :rot // 2], cos[0][:, :rot // 2].numpy(), rtol=0, atol=1e-5)
+    np.testing.assert_allclose(tab[:, rot // 2:], sin[0][:, :rot // 2].numpy(), rtol=0, atol=1e-5)
+    # ... and the axes really differ from a plain table (so the test above is not vacuous)
+    assert not np.allclose(tab, Q.mrope_table(cfg, np.arange(T)), atol=1e-3)
+
+
+def test_a_prompt_with_image_positions_matches_the_reference():
+    """A prompt whose image tokens carry their own (t, h, w) through the lowering's rotary override:
+    the golden model's final rows against the transformers reference given the same position ids,
+    and clearly closer to it than the same program run with the plain table."""
+    pytest.importorskip("torch")
+    cfg = _cfg_types(["linear_attention", "full_attention"], intermediate_size=512)
+    w = Q.random_weights(cfg, seed=7)
+    P = 8
+    x = Q.random_inputs(cfg, P, seed=21)
+    pids = np.array([[0, 1, 2, 3, 3, 3, 3, 4],           # temporal: four image tokens
+                     [0, 1, 2, 20, 20, 21, 21, 22],      # height
+                     [0, 1, 2, 40, 41, 40, 41, 42]])     # width
+    ref = Q.run_reference(cfg, w, x, [P], fake_quant=True, head=False, noncausal=True,
+                          position_ids=pids).final[0]
+    scale = np.abs(ref).max()
+
+    def run(rope):
+        low = _lower(cfg, w, P)
+        low.input(x, 0)
+        low.chunk(0, P, rope=rope)
+        return _golden(low, x, P)
+
+    right = np.abs(run(Q.mrope_table(cfg, pids)) - ref).max() / scale
+    plain = np.abs(run(Q.mrope_table(cfg, np.arange(P))) - ref).max() / scale
+    assert right < 1e-3, right
+    assert plain > 1e-3 and right < 0.3 * plain, (right, plain)
+
+
 def test_hidden_rows_read_back():
     cfg = _cfg()
     w = Q.random_weights(cfg, seed=5)
@@ -301,7 +371,60 @@ def test_the_real_2b_noncausal_pass_on_the_rtl(tmp_path):
     del got
 
 
+# ---------------------------------------------------------------------- the vision tower
+
+def _tower_image(size: int, seed: int = 5):
+    """A normalized (0.5 / 0.5) image with structure: smooth gradients plus noise."""
+    rng = np.random.default_rng(seed)
+    yy, xx = np.meshgrid(np.arange(size), np.arange(size), indexing="ij")
+    base = (np.sin(xx / 3.0) + np.cos(yy / 5.0))[:, :, None] / 2.0 + rng.normal(0, 0.3, (size, size, 3))
+    return np.ascontiguousarray(base.transpose(2, 0, 1), np.float32)
+
+
+@pytest.mark.skipif(not CKPT_2B.exists(), reason="needs the VLX-Decide checkpoint")
+def test_the_2b_tower_serves_a_256_image_in_64_tokens():
+    """The tower's own config: 24 blocks x 1024, 16 heads x 64, MLP 4096, a 2x2 merger to 2048 — and
+    a 256x256 image is one 16x16 grid, i.e. 256 patches and 64 visual tokens, in one program."""
+    from tars_mini import qwen_vit as V
+    cfg, w = V.vision_config(str(CKPT_2B)), V.load_vision(str(CKPT_2B))
+    assert (cfg.depth, cfg.hidden_size, cfg.intermediate_size) == (24, 1024, 4096)
+    assert (cfg.out_hidden_size, V.head_dim(cfg), cfg.spatial_merge_size) == (2048, 64, 2)
+    px, grid = V.patchify(_tower_image(256), cfg)
+    assert grid.tolist() == [[1, 16, 16]] and len(px) == 256
+    low = V.VisionLowering(cfg, w, patches_max=len(px), ddr_bytes=1 << 29)
+    assert (low.K, low.m_fc1.k, low.m_fc2.n) == (1536, 4096, 2048)
+    assert len(px) // low.ms2 == 64                       # visual tokens the text side receives
+    assert low.end < (1 << 29) and low.scratch_end < (1 << 28), (low.end, low.scratch_end)
+
+
+@pytest.mark.skipif(not CKPT_2B.exists(), reason="needs the VLX-Decide checkpoint")
+def test_the_2b_tower_matches_the_w8a8_reference():
+    """Its visual tokens on a 64x64 image (16 patches, 4 tokens) against the transformers tower with
+    every linear emulated as W8A8: the first block, then the merged tokens, and it has to track the
+    fp32 tower as closely as the W8A8 emulation itself does (the tolerance floor is the emulation's
+    own sensitivity: 12 quantized blocks at 1024 wide turn a 1e-7 input change into ~7 % of the
+    tokens)."""
+    from tars_mini import qwen_vit as V
+    cfg, w = V.vision_config(str(CKPT_2B)), V.load_vision(str(CKPT_2B))
+    px, grid = V.patchify(_tower_image(64), cfg)
+    pos, rope = V.position_embeddings(cfg, w, grid), V.rope_table(cfg, grid)
+    ref = V.run_reference(cfg, w, px, grid, fake_quant=True, blocks=True)
+    fp32 = V.run_reference(cfg, w, px, grid)
+    px2 = (px + np.random.default_rng(0).normal(0, 1e-7, px.shape).astype(np.float32)).astype(np.float32)
+    floor = np.abs(V.run_reference(cfg, w, px2, grid, fake_quant=True)["merged"] - ref["merged"]).max()
+    low = V.VisionLowering(cfg, w, patches_max=len(px), ddr_bytes=1 << 29)
+    got = low.run(px, pos, rope)
+    assert got.shape == ref["merged"].shape == (4, 2048)
+    first = low.run(px, pos, rope, blocks=1)
+    assert np.abs(first - ref["blocks"][0]).max() <= 5e-3 * np.abs(ref["blocks"][0]).max()
+    scale = np.abs(ref["merged"]).max()
+    assert np.abs(got - ref["merged"]).max() <= 4 * floor + 1e-3 * scale
+    rms = lambda a: float(np.sqrt((np.asarray(a) ** 2).mean()))
+    assert rms(got - ref["merged"]) <= 1.5 * rms(ref["merged"] - fp32["merged"])
+
+
 # ---------------------------------------------------------------------- the scratch bound
+
 @pytest.mark.parametrize("big", [False, True])
 @pytest.mark.parametrize("T", [1, 16, 32, 128])
 def test_scratch_bound_covers_the_peak(big, T):

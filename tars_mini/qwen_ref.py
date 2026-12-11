@@ -290,6 +290,37 @@ def random_ple_inputs(cfg, n_tokens: int, seed: int = 2) -> np.ndarray:
     return rng.normal(0, 0.3, (n_tokens, cols)).astype(np.float32)
 
 
+def mrope_table(cfg, position_ids) -> np.ndarray:
+    """The text backbone's rotary table [T, rot]: cos[rot/2] then sin[rot/2] per position, the way
+    `Qwen3_5RotaryEmbedding` builds it.
+
+    `position_ids` is [T] for a text prompt (all three axes equal, which is the plain table) or
+    [3, T] (temporal, height, width) for a prompt that carries image tokens, where the vision
+    tower's grid gives each image token its own (t, h, w). Qwen3.5 interleaves the axes in the
+    frequency index: frequency i of section H is the one at index `1, 4, 7, ...` and of section W at
+    `2, 5, 8, ...` (11 + 11 + 10 of the 32 pairs at rot = 64), everything else takes the temporal
+    value — see `Qwen3_5RotaryEmbedding.recomposition_frequencies`.
+    """
+    rp = cfg.rope_parameters
+    if isinstance(rp, dict) and "rope_theta" not in rp:            # nested per layer type
+        raise ValueError("mrope_table takes a config with one rope_parameters dict")
+    assert rp.get("rope_type", "default") == "default"
+    rot = int(cfg.head_dim * rp.get("partial_rotary_factor", 1.0))
+    theta, sect = np.float32(rp["rope_theta"]), list(rp.get("mrope_section") or [rot // 2])
+    inv = (1.0 / (theta ** (np.arange(0, rot, 2, dtype=np.float32) / np.float32(rot)))).astype(np.float32)
+    pid = np.asarray(position_ids)
+    pid = np.repeat(pid[None], 3, axis=0) if pid.ndim == 1 else pid
+    assert pid.shape[0] == 3 and pid.ndim == 2, "position_ids is [T] or [3, T]"
+    # fp32 throughout, the arithmetic Qwen3_5TextRotaryEmbedding does on `position_ids.float()`
+    ang = (pid.astype(np.float32)[:, :, None] * inv[None, None, :]).astype(np.float32)   # [3, T, rot/2]
+    g = ang[0].copy()
+    for dim, offset in ((1, 1), (2, 2)):         # H and W overwrite their interleaved frequencies
+        assert dim < len(sect), "mrope_section must list three axes"
+        idx = slice(offset, sect[dim] * 3, 3)
+        g[:, idx] = ang[dim][:, idx]
+    return np.concatenate([np.cos(g), np.sin(g)], axis=1).astype(np.float32)
+
+
 # ---------------------------------------------------------------------- the W8A8 linear
 def quant_tokens(x):
     """Per-token symmetric INT8 as TARS-mini's ROW_QUANT (fp32 steps, see numerics.quant_rows)."""

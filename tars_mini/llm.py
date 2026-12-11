@@ -249,6 +249,7 @@ class QwenLowering:
         self.state_fmt = C.OUT_FP16 if state_dtype == "fp16" else C.OUT_FP32
         self.keep_layers = keep_layers
         self.noncausal = noncausal
+        self.rope_ov: V | None = None       # chunk(rope=...) swaps the rotary table for this chunk
         self._emit_rec = True
         self.last_rec_spans: list[tuple[int, int]] = []
         self.scratch_high = 0                    # the largest measured scratch use per layer (see chunk)
@@ -612,12 +613,16 @@ class QwenLowering:
         p.elt(C.ELT_ADD, proj_n, self.ple0.rowv(t0, n), dst)
         p.elt(C.ELT_MUL, dst, pw["in_scale"], dst, bmode=C.BM_SCALAR)
 
-    def chunk(self, t0: int, n: int, all_rows: bool = False, parity: int = 0, spec: bool = False) -> None:
+    def chunk(self, t0: int, n: int, all_rows: bool = False, parity: int = 0, spec: bool = False,
+              rope: np.ndarray | None = None) -> None:
         """Tokens t0 .. t0 + n - 1 through every layer, the final norm and (with the head) the last
         token's logits; all_rows: every token's, for a speculative verify (logits_rows reads them).
         Each head block writes its n rows densely (LDY16 cannot span a vocabulary-wide row).
         parity: the DeltaNet state copy in use; spec: the last token writes the other copy, so a
-        rejected draft leaves this one as it was after token n - 2 (accepted: the parity flips)."""
+        rejected draft leaves this one as it was after token n - 2 (accepted: the parity flips).
+        rope: a [T, rot] table of cos|sin rows (qwen_ref.mrope_table) when the prompt's positions
+        are not the plain 0 .. T-1, e.g. a prompt with image tokens under M-RoPE; it lives with the
+        weights, so the layout the exporter writes stays the same when it is absent."""
         if self.noncausal:
             assert t0 == 0 and not all_rows and not spec and parity == 0, \
                 "noncausal mode runs the whole prompt in one chunk(0, P)"
@@ -625,6 +630,13 @@ class QwenLowering:
         self.parity, self.spec = parity, spec
         self.last_rec_spans = []
         p = self.p
+        if rope is not None:
+            assert np.shape(rope) == (self.T, self.rot), f"rope table {np.shape(rope)} != {self.T}x{self.rot}"
+            p.top = self.end
+            self.rope_ov = p.const(np.asarray(rope, F32))
+            self.end = p.top                    # part of the program, ahead of the queue
+        else:
+            self.rope_ov = None
         if self.ple_dim:
             p.top = self.scratch0
             self._project_ple(t0, n)
@@ -818,7 +830,8 @@ class QwenLowering:
         qn = p.mat(n, nh * hd)
         p.norm(q.heads(hd), w["qn"], self.eps, qn.heads(hd))
         qr = p.mat(n, nh * hd)
-        tab = (self.rope_tabs[w["rope"]] if "rope" in w else self.rope_tab).rowv(t0, (n * nh - 1) // nh + 1)
+        tab = (self.rope_ov if self.rope_ov is not None else
+               (self.rope_tabs[w["rope"]] if "rope" in w else self.rope_tab)).rowv(t0, (n * nh - 1) // nh + 1)
         p.rope(qn.heads(hd), tab, nh, rot, qr.heads(hd))
         if not w.get("kv_shared", False):
             k = p.mat(n, nkv * hd)

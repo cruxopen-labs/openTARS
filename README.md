@@ -228,6 +228,21 @@ golden model for the small config at P = 5 and P = 24 (`test_noncausal_pass_on_t
 66 minutes of Verilator (`TM_SLOW_RTL=1 TM_VLX_LAYERS=4 ... -k real_2b`; the 24 layers would be
 ~1.8 G cycles there, about 6.6 h).
 
+**Vision (host).** The tower is the same Qwen3.5 ViT as the chat models' — `vision_config` reads the
+checkpoint's own numbers (24 blocks, 1024 wide, 16 heads × 64, MLP 4096, a 2×2 merger to 2048) and
+`load_vision` now also takes the tower filed as plain `visual.*`. A 256×256 image is one 16×16 grid,
+256 patches and **64 visual tokens**, in one 344 MiB program of 2360 descriptors; the same 256 patches
+cost the 0.8B tower 289 M cycles (2.89 s) on the board, and the 2B's ~82 G MACs are 3.4× that, so
+**~10 s**. Its tokens match the W8A8 emulation of the transformers tower to the emulation's own
+sensitivity floor and track fp32 as closely as it does. For a prompt with image tokens the backbone
+needs M-RoPE: `qwen_ref.mrope_table` builds the cos|sin table with Qwen3.5's interleaved axis layout
+(H takes frequencies 1, 4, 7, … and W 2, 5, 8, … of the 32 pairs at rot = 64, the rest temporal) and
+`QwenLowering.chunk(..., rope=table)` swaps it in — checked against `Qwen3_5TextRotaryEmbedding`
+(1e-5) and end to end, where the golden model lands within 1e-3 of the reference while the plain table
+is 0.24% off. A text prompt's table is bit-identical to the plain one, so the board's export is
+unchanged. An image *request* on the board still needs its queue built on the board (the export ships
+one body per prompt length with text positions), which is the next step.
+
 ## Version history
 
 Hardware iterations, including simulation-only attempts marked below. Board measurements use a
