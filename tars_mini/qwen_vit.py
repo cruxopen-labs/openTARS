@@ -256,6 +256,7 @@ class VisionLowering:
         assert self.hd % 32 == 0, "the rotary width must be a multiple of 32"
         self.eps = VIT_EPS
         self.p = self.prog = Dev(ddr_bytes=ddr_bytes)
+        self.host_off: dict[str, int] | None = None
         # the per-image region first: its rows are the GEMMs' scale operands, and those are 24-bit
         # header fields (256 MiB), so the row-scale buffer has to sit below the weights, not above
         self.scratch0 = self.p.top
@@ -350,9 +351,14 @@ class VisionLowering:
             a = p.base + buf.off
             p.ddr[a:a + 4 * npad] = row.tobytes()
         x = self.x.rowv(0, n)
-        self._linear(p.const(np.asarray(patches, F32)), self.pe, x)      # patch embed
-        p.elt(C.ELT_ADD, x, p.const(np.asarray(pos, F32)), x)            # + position embedding
+        pxv = p.const(np.asarray(patches, F32))
+        self._linear(pxv, self.pe, x)                                    # patch embed
+        posv = p.const(np.asarray(pos, F32))
+        p.elt(C.ELT_ADD, x, posv, x)                                     # + position embedding
         ropet = p.const(np.asarray(rope, F32))
+        # where this image's own rows live: a program exported once serves every image if its host
+        # writes these five regions (see `host_regions`), which is what the board does per frame
+        self.host_off = dict(patches=pxv.off, pos=posv.off, rope=ropet.off)
         sc = V(self.sc.off, n, npad, self.sc.ld)                          # scores (npad wide)
         for b in self.blocks:
             h = self.h.rowv(0, n)
@@ -397,6 +403,28 @@ class VisionLowering:
         assert p.top <= self.scratch_end, "scratch_bytes too small for one image"
         p.top = self.end
         return out
+
+    def prepare(self, n: int) -> None:
+        """Lay out one image's host regions and its descriptors without running anything (the rows are
+        zeros): what an export of a reusable program needs before any frame exists."""
+        assert n % self.ms2 == 0 and n <= self.P
+        self.p.descs.clear()
+        self.p.queue_off = None
+        self._emit_image(np.zeros((n, self.K), F32), np.zeros((n, self.H), F32),
+                         np.zeros((n, self.hd), F32))
+
+    def host_regions(self) -> dict[str, dict[str, int]]:
+        """The five regions an image writes, as byte offset + length + row shape: a program exported
+        once serves every image whose host fills them (patches, position rows, rotary rows, the two
+        score-mask rows). Valid after `prepare` (or `run`)."""
+        if self.host_off is None:
+            raise RuntimeError("call prepare(n) or run(...) first: the regions are laid out per image")
+        n, npad = self.P, self.npad
+        return dict(patches=dict(off=self.host_off["patches"], bytes=n * self.K * 4, rows=n, cols=self.K),
+                    pos=dict(off=self.host_off["pos"], bytes=n * self.H * 4, rows=n, cols=self.H),
+                    rope=dict(off=self.host_off["rope"], bytes=n * self.hd * 4, rows=n, cols=self.hd),
+                    mask=dict(off=self.mask.off, bytes=npad * 4, rows=1, cols=npad),
+                    mbias=dict(off=self.mbias.off, bytes=npad * 4, rows=1, cols=npad))
 
     def run(self, patches: np.ndarray, pos: np.ndarray, rope: np.ndarray,
             blocks: int | None = None) -> np.ndarray:

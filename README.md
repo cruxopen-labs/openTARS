@@ -245,8 +245,17 @@ needs M-RoPE: `qwen_ref.mrope_table` builds the cos|sin table with Qwen3.5's int
 `QwenLowering.chunk(..., rope=table)` swaps it in — checked against `Qwen3_5TextRotaryEmbedding`
 (1e-5) and end to end, where the golden model lands within 1e-3 of the reference while the plain table
 is 0.24% off. A text prompt's table is bit-identical to the plain one, so the board's export is
-unchanged. An image *request* on the board still needs its queue built on the board (the export ships
-one body per prompt length with text positions), which is the next step. All the numbers, the file
+unchanged.
+
+**The tower on the board.** One export now serves every frame: `tools/prep_vision_kv260.py
+--patches-max 196` writes the 2B tower as a program with no image in it (338 MiB, 2360 descriptors)
+and lists the five regions a frame fills (patches, position rows, rotary rows, the two score-mask
+rows); `tools/vit_frame.py` turns an ffmpeg raw stream into one 2.06 MB blob per 224×224 frame and
+`sw/vit_tower.py --blob` copies it in and runs. On the board two frames through the same loaded
+program came back **identical to the golden model** (49×2048 tokens, max |diff| 0) at **569 M cycles =
+5.69 s per frame**. Still to come for a whole video-highlight request: the text pass that consumes
+those rows (the M-RoPE table written into the exported table, the visual rows into `x0`, the tower
+and the text image sharing one DDR buffer). All the numbers, the file
 inventory and the reproduce commands are in
 [docs/vlx_decide_2b/README.md](docs/vlx_decide_2b/README.md).
 

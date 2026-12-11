@@ -90,6 +90,23 @@ frequencies 1, 4, 7, ... and W 2, 5, 8, ... of the 32 pairs at rot = 64) fed thr
 against the reference. An image *request* on the board is not wired up: the export ships one prompt
 body per length with text positions, so an image request needs its queue built on the board.
 
+### The tower on the board (P1)
+
+One program now serves every frame (`tools/prep_vision_kv260.py --patches-max 196`: 338 MiB, 2360
+descriptors, the five per-frame regions listed in `meta.json` under `host`). `tools/vit_frame.py`
+slices an ffmpeg raw stream (`fps=1,scale=224:224`) into one 2.06 MB blob per frame, and
+`sw/vit_tower.py --blob` copies it into DDR at the exported offsets before the core starts:
+
+| | size | result |
+|---|---|---|
+| tower program (2B, 196 patches = 49 tokens) | 338 MiB | loads into 338 MiB of hugepages |
+| one frame's host rows | 2.06 MB | written in 5 regions |
+| one frame on the core | 569 M cycles | **5.69 s**, tokens **identical to the golden model** (max \|diff\| 0) |
+
+Two frames through the same loaded program both came back identical, so the per-frame cost is the
+compute, not a reload. What is left for a whole highlight request is the text pass that consumes those
+rows (see "Not done" below).
+
 ## Reproduce
 
 ```
@@ -111,5 +128,8 @@ that reads a checkpoint you download yourself.
 
 - W4A16 for this model: the 2B's activations/weights need more than the W4 path offers today, and the
   W4 bitstream is not published (see `docs/gemma4_w4/`).
-- An image request end to end on the board (queue built per request, or a second export).
+- An image *request* end to end on the board: the vision tower runs per frame and is bit-exact, but the
+  text pass that consumes its 49 visual rows per frame still has to write the M-RoPE table into the
+  exported one and put the rows in `x0` (and the tower and the text image have to share one DDR
+  buffer). The plan and the numbers are in [TODO.md](TODO.md) Step 9.
 - Longer prompts than T = 320, and batching several prompts in one queue.

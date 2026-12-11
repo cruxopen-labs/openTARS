@@ -165,3 +165,30 @@ would have to build its queue on the board (numpy there, no `tars_mini`) or expo
 The main README gained a Tested-models row (no decode: one noncausal pass per question), a vision
 paragraph and links; [README.md](README.md) here has the results, the file inventory, the reproduce
 commands and what is left out (W4A16, an image request on the board, T > 320, batching).
+
+## Step 9: video highlights, first half (P1: the vision tower on the board)
+
+Goal: pick the best frame of a clip for an edit. A frame is an *image* in the prompt (49 visual tokens
+at 224x224), so the model compares candidates as options of one choice question; the plan is in the
+report below. Done so far:
+
+- [x] one tower program for **every** frame: `tools/prep_vision_kv260.py --patches-max 196` exports
+      the 2B tower (338 MiB, 2360 descriptors) with the five per-image regions in `meta.json`
+      (`host`: patches, position rows, rotary rows, the two score-mask rows); `VisionLowering.prepare`
+      + `host_regions` lay them out, `test_a_generic_program_serves_every_image` shows a program with
+      a frame's rows written in gives exactly the tokens of a program that baked that frame in
+- [x] `tools/vit_frame.py`: an ffmpeg raw stream (`fps=1,scale=224:224`) → one 2.06 MB blob per frame
+      (the five regions) and, with `--golden`, the golden model's tokens; the live path loads only the
+      9 MB position table, not the 300 MB tower
+- [x] `sw/vit_tower.py --blob`: copies a blob into DDR at the exported offsets and runs the queue
+- [x] **on the board: two frames, one loaded program, `identical` to the golden model** (max |diff| 0,
+      49x2048 tokens each), **569 M cycles = 5.69 s per frame** (100 MHz), vs 2.89 s measured for the
+      0.8B tower's 256 patches — the 2B has 3.4x the MACs, so it lands where the estimate said
+
+Not done (second half): the text pass with those visual rows. The design is settled: the exported
+bodies share **one** rotary table (all prompt lengths slice its first P rows), so an image request
+needs no new descriptors — the host writes the M-RoPE rows into that table and the visual rows into
+its `x0` rows, and the manifest has to expose the table's offset. Then: 3 candidates at 224x224 =
+3 x 5.7 s of tower + one ~29 s pass over 277 tokens, and the tower and the text image have to share
+one DDR buffer (the core addresses one buffer), i.e. the tower exported at `base_addr` above the
+1457 MiB text image.

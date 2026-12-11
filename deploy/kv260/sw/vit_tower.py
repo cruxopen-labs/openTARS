@@ -1,14 +1,22 @@
-"""Run Qwen3.5-0.8B's vision tower on TARS-mini (KV260): one image in, visual tokens out.
+"""Run a vision tower on TARS-mini (KV260): one image in, visual tokens out.
 
     sudo python3 sw/vit_tower.py [--data data_vit] [--out /tmp/vit_tokens.npy]
+    sudo python3 sw/vit_tower.py --data data_vit2b --blob /tmp/0000.blob --out /tmp/tok.npy
 
-`data_vit/` is what `tools/prep_vision_kv260.py` writes on the PC: `program.bin` (one v0.4 program
-whose queue holds the whole tower — patch embed, 24 block descriptors x 12, merger — with the image's
-patches, position rows and rotary rows already in it), `meta.json` (queue address and length, the
-output rows) and `tokens_golden.npy` (what the golden model computes, to compare against).
+`data_vit/` is what `tools/prep_vision_kv260.py --image ...` writes on the PC: `program.bin` (one
+v0.4 program whose queue holds the whole tower — patch embed, the block descriptors, the merger —
+with the image's patches, position rows and rotary rows already in it), `meta.json` (queue address
+and length, the output rows, the host regions) and `tokens_golden.npy` (what the golden model
+computes, to compare against).
 
-The host does nothing but load the image, start the core once and read the tokens back. The board's
-image has no systolic array, so the GEMMs run on the extension unit in passes of four patch rows.
+`data_vit2b/` is the general form of the same export (`--patches-max 196`): the program is exported
+once and holds no image, and `meta.json` lists the five regions a frame fills (`host`: patches,
+position rows, rotary rows, the two score-mask rows). `tools/vit_frame.py` writes those bytes as one
+`.blob` per frame; `--blob` copies it into DDR before the core starts, so one loaded program serves
+every frame of a clip — only the 2 MB blob changes.
+
+The host does nothing else: the board's core has no systolic array, so the GEMMs run on the
+extension unit in passes of four patch rows.
 """
 from __future__ import annotations
 
@@ -25,13 +33,14 @@ import numpy as np  # noqa: E402
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", default=str(Path(__file__).resolve().parent.parent / "data_vit"))
+    ap.add_argument("--blob", default=None, help="a frame's host regions (tools/vit_frame.py)")
     ap.add_argument("--out", default="/tmp/vit_tokens.npy")
     ap.add_argument("--compare", default=None, help="tokens to compare against (default: the export's own)")
     args = ap.parse_args()
     d = Path(args.data)
     m = json.loads((d / "meta.json").read_text())
     size, cnt, qaddr = int(m["ddr_bytes"]), int(m["descs"]), int(m["queue_addr"])
-    print(f"vision tower: {m['image']} -> {int(m['height'])}x{int(m['width'])}, {int(m['patches'])} patches, "
+    print(f"vision tower: {m['image'] or 'generic'} -> {int(m['patches'])} patches, "
           f"{int(m['tokens'])} visual tokens, {cnt} descriptors, {size >> 20} MiB", flush=True)
 
     dev = B.Fpga(mem_bytes=size)
@@ -44,6 +53,17 @@ def main() -> int:
                 raise IOError("short read of program.bin")
             pos += k
     print(f"  loaded {size >> 20} MiB into {len(buf) >> 20} MiB of hugepages", flush=True)
+
+    if args.blob is not None:                     # this frame's rows, in the export's region order
+        blob = Path(args.blob).read_bytes()
+        at = 0
+        for name, info in m["host"].items():
+            n, off = int(info["bytes"]), int(info["off"])
+            mv[off:off + n] = blob[at:at + n]     # a memoryview, not the numpy array `dev.mem`
+            at += n
+        if at != len(blob):
+            raise IOError(f"{args.blob}: {len(blob)} B, the regions take {at} B")
+        print(f"  frame rows {len(blob)} B into {len(m['host'])} regions", flush=True)
     dev.to_dev(0, size)
 
     t0 = time.time()

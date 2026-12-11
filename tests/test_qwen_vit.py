@@ -154,6 +154,43 @@ def test_one_program_serves_a_smaller_image(small):
     np.testing.assert_allclose(got, ref, rtol=1e-4, atol=1e-5 * max(float(np.abs(ref).max()), 1.0))
 
 
+def test_a_generic_program_serves_every_image(small):
+    """`prepare(n)` lays out a program for any image of n patches and reports the five regions a host
+    fills per image; writing a frame's rows there gives exactly the tokens of a program that baked
+    that frame in. This is what the board does per frame (the program is exported once)."""
+    cfg, w = small
+    px, grid = V.patchify(_image(8), cfg)
+    pos, rope = V.position_embeddings(cfg, w, grid), V.rope_table(cfg, grid)
+    n = len(px)
+    baked = V.VisionLowering(cfg, w, patches_max=n, ddr_bytes=1 << 23)
+    want = baked.run(px, pos, rope)
+    gen = V.VisionLowering(cfg, w, patches_max=n, ddr_bytes=1 << 23)
+    gen.prepare(n)
+    reg = gen.host_regions()
+    npad = reg["mask"]["cols"]
+    on, ng = np.zeros(npad, V.F32), np.zeros(npad, V.F32)
+    on[:n], ng[n:] = 1.0, V.MASK_NEG
+    rows = dict(patches=np.asarray(px, np.float32).tobytes(),
+                pos=np.asarray(pos, np.float32).tobytes(),
+                rope=np.asarray(rope, np.float32).tobytes(),
+                mask=on.tobytes(), mbias=ng.tobytes())
+    ddr, q, cnt = gen.p.build()
+    buf = bytearray(ddr)
+    for name, data in rows.items():
+        assert len(data) == reg[name]["bytes"], (name, len(data), reg[name]["bytes"])
+        buf[reg[name]["off"]:reg[name]["off"] + len(data)] = data
+    st = Machine(buf, gemv_only=True).run_queue(q, cnt)
+    assert st.done and st.err_code == 0, (st.err_code, st.op_idx)
+    out = gen.out.rowv(0, n // cfg.spatial_merge_size ** 2)
+    base = gen.p.base + out.off
+    got = np.stack([np.frombuffer(bytes(buf[base + r * out.ld: base + r * out.ld + 4 * out.cols]), "<f4")
+                    for r in range(out.rows)])
+    np.testing.assert_array_equal(got, want)
+    # the layout is deterministic: a baked program keeps those very rows at those very offsets
+    for name in ("patches", "pos", "rope"):
+        assert baked.host_off[name] == reg[name]["off"], name
+
+
 def test_the_gemv_only_profile_gives_the_same_tokens(small):
     """The board image has no array: a GEMM keeps any M and K <= 4096 and the core runs it in passes
     of GB = 4 rows. Same descriptors, same tokens — the cost is the weight stream, not the result."""

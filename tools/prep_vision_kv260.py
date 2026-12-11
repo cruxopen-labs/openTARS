@@ -64,9 +64,14 @@ def load_image(path: str | Path, cfg, pre: dict) -> tuple[np.ndarray, tuple[int,
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", default="<home>/models/Qwen3.5-0.8B")
-    ap.add_argument("--image", required=True)
+    ap.add_argument("--image", default=None, help="bake this image into the program (one-program-per-image)")
+    ap.add_argument("--patches-max", type=int, default=None,
+                    help="with no --image: export a program any image of this patch count can use")
+    ap.add_argument("--ddr-mib", type=int, default=256)
     ap.add_argument("--out", default="build/data_vit")
     args = ap.parse_args()
+    if args.image is None and args.patches_max is None:
+        ap.error("give --image (one program per image) or --patches-max (one program for every image)")
 
     ck = Path(args.ckpt)
     pre = json.loads((ck / "preprocessor_config.json").read_text())
@@ -74,34 +79,49 @@ def main() -> int:
               "shortest_edge": pre["size"]["shortest_edge"], "longest_edge": pre["size"]["longest_edge"]}
     cfg = V.vision_config(ck)
     w = V.load_vision(ck)
-    img, (h, wd) = load_image(args.image, cfg, images)
-    px, grid = V.patchify(img, cfg)
-    pos, rope = V.position_embeddings(cfg, w, grid), V.rope_table(cfg, grid)
-    n = len(px)
-    print(f"{args.image}: {wd}x{h} -> {n} patches ({grid.tolist()}), {n // cfg.spatial_merge_size ** 2} tokens")
+    px = pos = rope = None
+    grid = None
+    if args.image is not None:
+        img, (h, wd) = load_image(args.image, cfg, images)
+        px, grid = V.patchify(img, cfg)
+        pos, rope = V.position_embeddings(cfg, w, grid), V.rope_table(cfg, grid)
+        print(f"{args.image}: {wd}x{h} -> {len(px)} patches ({grid.tolist()}), "
+              f"{len(px) // cfg.spatial_merge_size ** 2} tokens")
+    P = args.patches_max if args.patches_max is not None else len(px)
 
-    low = V.VisionLowering(cfg, w, patches_max=n, ddr_bytes=1 << 28)
-    tokens = low.run(px, pos, rope)                               # the golden model
+    low = V.VisionLowering(cfg, w, patches_max=P, ddr_bytes=args.ddr_mib << 20)
+    tokens = None
+    if px is not None:
+        tokens = low.run(px, pos, rope)                           # the golden model
+    else:
+        low.prepare(P)                                            # generic: zero rows, real queue
     ddr, q, cnt = low.p.build()
     size = -(-(q + 64 * cnt) // HPAGE) * HPAGE                    # the queue sits above the buffers
     assert size <= len(ddr), (size, len(ddr))
-    out = low.out.rowv(0, n // cfg.spatial_merge_size ** 2)
+    out = low.out.rowv(0, P // cfg.spatial_merge_size ** 2)
+    regions = low.host_regions()
 
-    ref = V.run_reference(cfg, w, px, grid, fake_quant=True)["merged"]
-    rel = float(np.abs(tokens - ref).max() / max(np.abs(ref).max(), 1e-30))
-    print(f"program {size >> 20} MiB, {cnt} descriptors, queue at {q:#x}; "
-          f"golden vs the W8A8 reference: {100 * rel:.2f}% of scale")
+    meta = dict(image=args.image, height=(grid[0][1] * cfg.patch_size) if grid is not None else None,
+                width=(grid[0][2] * cfg.patch_size) if grid is not None else None,
+                patches=P, patches_max=P, grid=grid.tolist() if grid is not None else None,
+                tokens=int(P // cfg.spatial_merge_size ** 2),
+                hidden=int(cfg.out_hidden_size), descs=cnt, queue_addr=q, ddr_bytes=size,
+                out_off=out.off, out_ld=out.ld, out_rows=out.rows, out_cols=out.cols,
+                out_base=low.p.base, host=regions)
+    if tokens is not None:
+        ref = V.run_reference(cfg, w, px, grid, fake_quant=True)["merged"]
+        rel = float(np.abs(tokens - ref).max() / max(np.abs(ref).max(), 1e-30))
+        print(f"program {size >> 20} MiB, {cnt} descriptors, queue at {q:#x}; "
+              f"golden vs the W8A8 reference: {100 * rel:.2f}% of scale")
 
     outd = Path(args.out)
     outd.mkdir(parents=True, exist_ok=True)
     (outd / "program.bin").write_bytes(bytes(ddr[:size]))
-    np.save(outd / "tokens_golden.npy", tokens)
-    meta = dict(image=str(args.image), height=h, width=wd, patches=n, grid=grid.tolist(),
-                tokens=int(tokens.shape[0]), hidden=int(tokens.shape[1]), descs=cnt, queue_addr=q,
-                ddr_bytes=size, out_off=out.off, out_ld=out.ld, out_rows=out.rows, out_cols=out.cols,
-                out_base=low.p.base)
+    if tokens is not None:
+        np.save(outd / "tokens_golden.npy", tokens)
     (outd / "meta.json").write_text(json.dumps(meta, indent=1) + "\n")
-    print(f"wrote {outd}/program.bin, meta.json, tokens_golden.npy")
+    print(f"wrote {outd}/program.bin, meta.json" + (", tokens_golden.npy" if tokens is not None else ""))
+    print(f"  host regions: " + ", ".join(f"{k}@{v['off']:#x}({v['bytes']} B)" for k, v in regions.items()))
     return 0
 
 
