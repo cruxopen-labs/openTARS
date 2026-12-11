@@ -107,6 +107,30 @@ Two frames through the same loaded program both came back identical, so the per-
 compute, not a reload. What is left for a whole highlight request is the text pass that consumes those
 rows (see "Not done" below).
 
+### An image request, end to end (P1)
+
+A frame is an image in the prompt: `render(..., n_images)` writes one
+`<|vision_start|><|image_pad|><|vision_end|>` run per frame where the chat template does (before the
+user text), `prepare(..., n_visual=...)` expands each `<|image_pad|>` into that frame's 49 rows, and
+`mm_positions` gives the stream the M-RoPE positions the backbone expects (`get_rope_index`: a frame's
+tokens sit at `(pos, pos+i, pos+j)` of the merged grid, and the stream moves on by 7 for a 224x224
+frame, not 49). The host then writes two things into the 1457 MiB image and the run uses no new
+descriptors: those positions' rotary rows (`mrope_rows`, bit-equal to `mrope_table`) over the exported
+table's first P rows, and the tower's rows over the `x0` rows of the image tokens.
+
+| three frames of a clip, one choice | result |
+|---|---|
+| prompt | **307 tokens, 181 positions** (3 x 51 tokens, 3 x 7 positions) |
+| on the core | **3.29 G cycles = 34.5 s**, answer **B**, logits 2.3648996 / 4.1938686 / 1.8057766 |
+| the same run through the golden descriptor model on the PC | the **identical** logits |
+| one clip in all | tower 3 x 5.69 s + 34.5 s = **51 s**, plus the image load (5 s warm, ~100 s cold) |
+
+The int8 pass and the FP32+int8-emulation reference (`run_reference`) agree on the decision but not to
+the last bit: the three selftest questions differ by up to 0.44 in logits and the image request by
+0.32, i.e. the same spread, so the image path adds no deviation of its own. What *is* bit-exact is the
+board against the golden descriptor model, and the M-RoPE positions and rows against the upstream
+implementations.
+
 ## Reproduce
 
 ```
@@ -128,8 +152,8 @@ that reads a checkpoint you download yourself.
 
 - W4A16 for this model: the 2B's activations/weights need more than the W4 path offers today, and the
   W4 bitstream is not published (see `docs/gemma4_w4/`).
-- An image *request* end to end on the board: the vision tower runs per frame and is bit-exact, but the
-  text pass that consumes its 49 visual rows per frame still has to write the M-RoPE table into the
-  exported one and put the rows in `x0` (and the tower and the text image have to share one DDR
-  buffer). The plan and the numbers are in [TODO.md](TODO.md) Step 9.
+- A resident daemon: every request reloads the 1457 MiB image (5 s warm). The tower and the text image
+  cannot be resident at once yet (one DDR buffer per process), so a clip pays either a tower load or a
+  text load unless the tower is exported above the text image.
+- More than three 224x224 frames in one pass: T = 320 leaves room for 3 (307 tokens); 4 needs T >= 352.
 - Longer prompts than T = 320, and batching several prompts in one queue.

@@ -67,6 +67,44 @@ def test_patchify_is_the_processors_order(small):
     np.testing.assert_array_equal(got, ref.reshape(*got.shape))
 
 
+def test_mm_positions_are_the_upstream_rope_index():
+    """`mm_positions` is `Qwen3_5Model.get_rope_index`, run here as the oracle: text runs advance one
+    position per token, an image's tokens sit at (pos, pos+i, pos+j) of the merged grid and the stream
+    moves on by max(gh, gw) / merge (7 for a 224x224 frame), which is what makes two images in one
+    prompt occupy 14 positions between them instead of 98."""
+    import types
+    import torch
+    from tars_mini import qwen_ref as R
+    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5Model
+
+    stub = types.SimpleNamespace(
+        config=types.SimpleNamespace(vision_config=types.SimpleNamespace(spatial_merge_size=2)))
+    stub.get_vision_position_ids = types.MethodType(Qwen3_5Model.get_vision_position_ids, stub)
+
+    def upstream(types_, grids):
+        n = len(types_)
+        ids = torch.zeros(1, n, dtype=torch.long)
+        mm = torch.as_tensor(types_, dtype=torch.int32)[None]
+        pos, _ = Qwen3_5Model.get_rope_index(
+            stub, ids, mm, image_grid_thw=None if grids is None else torch.as_tensor(grids))
+        return pos[:, 0].numpy()                    # (3, batch, T) -> the one sequence
+
+    for segs, types_, grids in [
+        ([("text", 5)], [0] * 5, None),
+        ([("text", 3), ("image", (1, 4, 4)), ("text", 2)], [0] * 3 + [1] * 4 + [0] * 2, [[1, 4, 4]]),
+        ([("text", 3), ("image", (1, 14, 14)), ("text", 2), ("image", (1, 14, 14)), ("text", 4)],
+         [0] * 3 + [1] * 49 + [0] * 2 + [1] * 49 + [0] * 4, [[1, 14, 14], [1, 14, 14]]),
+    ]:
+        np.testing.assert_array_equal(R.mm_positions(segs), upstream(types_, grids))
+    # the compression, spelled out: 3 text + 49 + 2 text + 49 + 4 text tokens end at position 22
+    p = R.mm_positions([("text", 3), ("image", (1, 14, 14)), ("text", 2),
+                        ("image", (1, 14, 14)), ("text", 4)])
+    assert p.shape == (3, 107)
+    assert (p[0, 3], p[2, 3], p[2, 51]) == (3, 3, 9)          # first / last token of image 1
+    assert (p[0, 52], p[1, 58], p[2, 58]) == (10, 12, 16)     # text after it, then image 2
+    assert (p[0, 103], p[0, 106]) == (19, 22)
+
+
 def test_rope_table_is_the_axial_rotation(small):
     """The table row per patch is cos[rot/2] then sin[rot/2] of [h (rot/4), w (rot/4)]: applying
     the contract's rope (numerics.rope_rows) reproduces the tower's rotate_half form."""

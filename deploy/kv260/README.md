@@ -54,6 +54,7 @@
 | `data_vit/` | 视觉塔的导出（`tools/prep_vision_kv260.py`，一张图一个 program 约 118 MiB）：`program.bin`、`meta.json`、`tokens_golden.npy` |
 | `data_vlx2b/` | VLX-Decide-1.0-2B 的导出（`tools/export_kv260.py --noncausal --T 320`，约 2.5 GB）：`image.bin`（1457 MiB，24 层、无 LM head）、`queues_rec.bin`（18 个 DeltaNet 层的递推表 33.8 MiB）、`queues_p.bin`（320 个 prompt 长度的主体 21.3 MiB）、`readout.npz`（code/pointer 读出）、`expected.json` |
 | `data_vit2b/` | VLX 的视觉塔（`tools/prep_vision_kv260.py --patches-max 196`，338 MiB / 2360 条描述符）：**一个 program 服务所有帧**。`meta.json` 的 `host` 列出每帧要写的五个区（patch、位置行、旋转行、两条 score mask）；`tools/vit_frame.py` 把 ffmpeg 的 raw 流切成一帧一个 2.06 MB 的 `.blob`，`sudo python3 sw/vit_tower.py --data data_vit2b --blob 0000.blob --compare 0000.npy` 逐比特比对（板上实测 5.69 s/帧） |
+| `sw/vlx_decide.py --frames` | 带图的请求：`--frames 0000.npy,0001.npy,...`（塔输出的每帧 49×2048 token，`--grid 14x14` 覆盖默认的方图）把候选帧当图像塞进同一个 choice 问题。运行时按 chat template 写 `<|vision_start|><|image_pad|><|vision_end|>`、把每个 `<|image_pad|>` 展开成 49 行、按 `get_rope_index` 算 M-RoPE 位置，再把旋转行写进导出镜像里的那张表、把塔的行写进图像 token 的 `x0`（描述符完全不变）。manifest 因此多了 `rope_off/rope_ld/rope_rot/rope_theta/mrope_section/image_merge` |
 | `data_gemma4/`、`data_gemma4_w4/` | Gemma 4 E2B 的 W8A8 / W4A16 导出（T=512，约 1.9 / 1.21 GiB；`ple_bf16.bin`、`embed_bf16.bin` 可在板上硬链接共享）。W4A16 目录的 `min_firmware=0x00040001`（VERSION bit 0 = 带 W4 单元），当前 0x00040000 的固件会拒绝加载——这正确表示了"W4 比特流尚未发布" |
 | `data_fp16/`、`data_fp32_v34/`、`firmware_v34/` | FP16 状态实验（需要 v3.4 固件，`run.sh` 不加载，仅存档） |
 | `firmware_v33_profile/` | 带分算子计数器的 v3.3 实验比特流（仅存档） |

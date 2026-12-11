@@ -192,3 +192,38 @@ its `x0` rows, and the manifest has to expose the table's offset. Then: 3 candid
 3 x 5.7 s of tower + one ~29 s pass over 277 tokens, and the tower and the text image have to share
 one DDR buffer (the core addresses one buffer), i.e. the tower exported at `base_addr` above the
 1457 MiB text image.
+
+### Step 9, second half: an image request end to end (done)
+
+- [x] the export's manifest carries the rotary table's `rope_off` / `rope_ld` / `rope_rot` and what the
+      host needs for the angles (`rope_theta`, `mrope_section`, `image_merge`); the image is
+      byte-identical to the previous export (same sha256), so only the 40 KB manifest changed
+- [x] `sw/vlx_decide.py` (the runtime on the board *and* the module the host tools import):
+      `render(..., n_images)` puts one `<|vision_start|><|image_pad|><|vision_end|>` run per frame
+      where the chat template does, `prepare(..., n_visual=...)` expands each `<|image_pad|>` into that
+      frame's 49 rows (the processor's `replace_image_token`, on ids, with the option rows moved to
+      their expanded positions), `mm_positions` is `get_rope_index` and `mrope_rows` the M-RoPE table,
+      `rows(..., visual=, rope=)` writes both into DDR before the run; `ask_images` is the whole request
+- [x] checked against the upstream code: `mm_positions` == `Qwen3_5Model.get_rope_index` on three
+      streams (up to two 224x224 frames), and the rows the runtime writes into DDR are bit-equal to
+      `mrope_table(position_ids)`, which the rotary-embedding test already pins to
+      `Qwen3_5TextRotaryEmbedding`
+- [x] a program built with the plain table plus the rows written **afterwards** is the same pass as
+      handing that table to the lowering (`test_the_table_written_after_the_build_is_the_override`),
+      so the exported program serves any prompt's positions, and a text prompt after an image prompt
+      gets the exported rows back (restored from the image, `selftest` still bit-exact)
+- [x] on the board, a real 3-frame highlight request: `{"state": {"clip": "dashcam_014.mp4", ...},
+      "question": {"type": "choice", "criteria": {"A": "the frame at 3.0 seconds", ...}}}` with the
+      three frames' tokens -- **307 tokens, 181 positions** (each 224x224 frame costs 51 tokens but
+      only 7 positions, so the frames fit where tokens would not), **3.29 G cycles = 34.5 s**, answer
+      **B (the frame at 6.0 seconds)**, and the same run through the golden descriptor model on the PC
+      gives the **identical logits** (2.3648996353149414 / 4.193868637084961 / 1.805776596069336 both).
+
+What the numbers mean for the pipeline: one clip = tower 3 x 5.69 s + one pass 34.5 s = **51 s** plus
+the 1457 MiB image load (5-100 s, a daemon would keep it). The int8 pass and the FP32+int8-emulation
+reference (`run_reference`) agree on the decision but not bit for bit: the same three selftest
+questions differ by up to 0.44 in logits, and the image request by 0.32 -- i.e. the image path adds
+no deviation of its own, the gap is the pre-existing int8-path spread.
+
+Still out: an audio/caption path (decided against), a resident daemon, and a queue for a clip's frames
+in one pass (T = 320 leaves room for 3 frames, 4 would need T >= 368).

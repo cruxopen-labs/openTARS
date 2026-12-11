@@ -311,6 +311,17 @@ def export(args) -> None:
              mem_bytes=mem_bytes, chat_prefix=pre, chat_suffix=post, eos_ids=[int(e) for e in eos],
              queue_index=index, head_blocks=[lin.n for lin in low.head_lins],
              noncausal=nc or None, y_off=low.y.off if nc else None, y_ld=low.y.ld if nc else None,
+             # the rotary table the noncausal pass reads (row t = cos|sin of position t): a prompt
+             # with image tokens overwrites rows [0, P) with its own M-RoPE values, no new descriptors
+             rope_off=(low.rope_tab.off if getattr(low, "rope_tab", None) is not None else None),
+             rope_ld=(low.rope_tab.ld if getattr(low, "rope_tab", None) is not None else None),
+             rope_rot=(low.rot if getattr(low, "rope_tab", None) is not None else None),
+             # what the host needs to write a prompt's own M-RoPE rows: the angles and the axis layout
+             rope_theta=(float(cfg.rope_parameters["rope_theta"])
+                         if getattr(low, "rope_tab", None) is not None else None),
+             mrope_section=(list(cfg.rope_parameters.get("mrope_section") or [])
+                            if getattr(low, "rope_tab", None) is not None else None),
+             image_merge=int(getattr(cfg, "spatial_merge_size", 2)),
              **nc_meta)
     if nc:
         write_readout(args.ckpt, out)

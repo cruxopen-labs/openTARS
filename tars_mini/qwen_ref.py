@@ -321,6 +321,32 @@ def mrope_table(cfg, position_ids) -> np.ndarray:
     return np.concatenate([np.cos(g), np.sin(g)], axis=1).astype(np.float32)
 
 
+def mm_positions(segments, merge: int = 2) -> np.ndarray:
+    """`position_ids` [3, T] for a token stream of text runs and images (`Qwen3_5Model.get_rope_index`).
+
+    `segments` lists the stream in order: ``("text", n)`` for a run of n text tokens (the
+    ``vision_start`` / ``vision_end`` markers are text) and ``("image", (1, gh, gw))`` for one image
+    with that feature grid. An image takes ``gh/merge * gw/merge`` tokens -- the merged patch grid in
+    raster order -- at ``(t, h, w) = (pos, pos + i, pos + j)``, after which the stream's position
+    advances by ``max(gh, gw) // merge``, the compression the backbone expects between two images.
+    """
+    rows, pos = [], 0
+    for kind, v in segments:
+        if kind == "text":
+            rows.append(np.repeat(np.arange(pos, pos + v, dtype=np.int64)[None], 3, axis=0))
+            pos += int(v)
+        elif kind == "image":
+            t, gh, gw = (int(x) for x in v)
+            assert t == 1, f"one image is one frame here, got a grid of {t} frames"
+            th, tw = gh // merge, gw // merge
+            ii, jj = [a.ravel() for a in np.meshgrid(np.arange(th), np.arange(tw), indexing="ij")]
+            rows.append(pos + np.stack([np.zeros_like(ii), ii, jj]))
+            pos += max(gh, gw) // merge
+        else:
+            raise ValueError(f"unknown segment {kind!r}")
+    return np.concatenate(rows, axis=1) if rows else np.zeros((3, 0), np.int64)
+
+
 # ---------------------------------------------------------------------- the W8A8 linear
 def quant_tokens(x):
     """Per-token symmetric INT8 as TARS-mini's ROW_QUANT (fp32 steps, see numerics.quant_rows)."""

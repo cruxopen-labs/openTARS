@@ -253,10 +253,19 @@ and lists the five regions a frame fills (patches, position rows, rotary rows, t
 rows); `tools/vit_frame.py` turns an ffmpeg raw stream into one 2.06 MB blob per 224×224 frame and
 `sw/vit_tower.py --blob` copies it in and runs. On the board two frames through the same loaded
 program came back **identical to the golden model** (49×2048 tokens, max |diff| 0) at **569 M cycles =
-5.69 s per frame**. Still to come for a whole video-highlight request: the text pass that consumes
-those rows (the M-RoPE table written into the exported table, the visual rows into `x0`, the tower
-and the text image sharing one DDR buffer). All the numbers, the file
-inventory and the reproduce commands are in
+5.69 s per frame**.
+
+**An image request on the board.** A frame is an image in the prompt: `sw/vlx_decide.py` writes one
+`<|vision_start|><|image_pad|><|vision_end|>` run per frame, expands it into the frame's 49 rows, and
+gives the stream the M-RoPE positions and rotary rows the backbone expects (a 224² frame costs 51
+tokens but only 7 positions). Nothing about the export changes: the host writes those rotary rows over
+the exported table's first P rows and the tower's rows over the `x0` rows of the image tokens. Three
+frames of a clip in one choice question run as **307 tokens in 34.5 s** (3.29 G cycles) and the
+board's logits are **identical to the golden descriptor model's**; with the tower that is **51 s per
+clip**. `tools/vlx_image_request.py` builds the request and the reference answer and compares the two.
+The int8 pass and the FP32+int8-emulation reference agree on the decision but differ by up to ~0.4 in
+logits on text prompts too, so that gap is the int8 path's spread, not the images'. All the numbers,
+the file inventory and the reproduce commands are in
 [docs/vlx_decide_2b/README.md](docs/vlx_decide_2b/README.md).
 
 ## Version history

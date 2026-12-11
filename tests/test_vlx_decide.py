@@ -204,6 +204,38 @@ def test_noncausal_matches_the_w8a8_reference(types, tol, P):
     assert rel < tol, rel
 
 
+def test_the_table_written_after_the_build_is_the_override():
+    """A prompt with image tokens on the board has no descriptors of its own: the host writes its
+    M-RoPE rows over the exported table's first P rows. That has to be the same pass as handing the
+    table to the lowering (`chunk(..., rope=...)`, the path checked against the reference) -- so an
+    exported program can serve any prompt's positions."""
+    cfg = _cfg_types(["full_attention", "linear_attention"])
+    w = Q.random_weights(cfg, seed=5)
+    T = 12
+    x = Q.random_inputs(cfg, T, seed=7)
+    pos = np.array([[0, 1, 2, 3, 3, 3, 3, 4, 4, 4, 5, 6],
+                    [0, 1, 2, 3, 3, 4, 4, 3, 3, 4, 5, 6],
+                    [0, 1, 2, 3, 4, 3, 4, 3, 4, 3, 5, 6]])
+    tab = Q.mrope_table(cfg, pos)
+    over = _lower(cfg, w, T)
+    over.input(x, 0)
+    over.chunk(0, T, rope=tab)
+    want = _golden(over, x, T)
+    gen = _lower(cfg, w, T)                              # built with the plain table ...
+    gen.input(x, 0)
+    gen.chunk(0, T)
+    ddr, q, n = gen.p.build()
+    off, rot = gen.rope_tab.off, tab.shape[1]
+    assert gen.rope_tab.ld == 4 * rot, (gen.rope_tab.ld, rot)
+    ddr = bytearray(ddr)
+    ddr[off:off + 4 * T * rot] = np.ascontiguousarray(tab, np.float32).tobytes()
+    m = Machine(ddr, gemv_only=True)                      # ... and the rows written afterwards
+    st = m.run_queue(q, n)
+    assert st.done and st.err_code == 0, st
+    np.testing.assert_array_equal(gen.final_of(m.ddr, T), want)
+    assert not np.array_equal(want, _golden(gen, x, T))   # the plain table really reads differently
+
+
 def test_mrope_table_is_the_plain_table_for_a_text_prompt():
     """A text prompt's M-RoPE has all three axes equal, so the table equals the plain one: the same
     descriptors, byte for byte, with and without the override."""
@@ -246,7 +278,61 @@ def test_mrope_positions_follow_the_official_rotary():
     assert not np.allclose(tab, Q.mrope_table(cfg, np.arange(T)), atol=1e-3)
 
 
-def test_a_prompt_with_image_positions_matches_the_reference():
+def test_the_runtime_writes_the_rows_the_lowering_reads():
+    """The board's runtime (`deploy/kv260/sw/vlx_decide.py`, also imported by the host tools) builds a
+    prompt with one image run per frame, the stream's M-RoPE positions for it and that prompt's rotary
+    rows; those have to be the tars_mini numbers the lowering was checked against, bit for bit."""
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deploy/kv260/sw"))
+    import vlx_decide as V
+    cfg = _cfg_types(["full_attention"])
+    rot = int(cfg.head_dim * cfg.rope_parameters["partial_rotary_factor"])
+    manifest = {"rope_rot": rot, "rope_theta": cfg.rope_parameters["rope_theta"],
+                "mrope_section": list(cfg.rope_parameters["mrope_section"]), "image_merge": 2}
+    ids = [7] * 5 + [99] * 49 + [7] * 3 + [99] * 49 + [7] * 2
+    n, grid = [49, 49], [(14, 14), (14, 14)]
+    pos = V.mm_positions(ids, n, 99, grid, 2)
+    np.testing.assert_array_equal(
+        pos, Q.mm_positions([("text", 5), ("image", (1, 14, 14)), ("text", 3),
+                             ("image", (1, 14, 14)), ("text", 2)]))
+    np.testing.assert_array_equal(V.mrope_rows(manifest, pos), Q.mrope_table(cfg, pos))
+    # the 2B export's own table, restored: a text prompt after an image prompt reads the export again
+
+
+def test_the_runtime_expands_one_image_token_per_frame():
+    """`prepare(n_visual=...)` is the processor's `replace_image_token` on ids: one `<|image_pad|>` per
+    image in the template becomes that frame's 49 tokens, after `<|vision_start|>`, and the option rows
+    stay where they were (they follow the images)."""
+    ckpt = Path("<home>/models/VLX-Decide-1.0-2B")
+    if not (ckpt / "tokenizer.json").is_file():
+        pytest.skip("no VLX-Decide-1.0-2B checkpoint")
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deploy/kv260/sw"))
+    import vlx_decide as V
+    from transformers import AutoTokenizer
+    tk = AutoTokenizer.from_pretrained(ckpt, trust_remote_code=False)
+    m1, m2 = "⁣SYS⁣", "⁣USR⁣"
+    t3 = tk.apply_chat_template([{"role": "system", "content": m1}, {"role": "user", "content": m2}],
+                                tokenize=False, add_generation_prompt=True, enable_thinking=False)
+    sys_pre, rest = t3.split(m1)
+    user_mid, asuf = rest.split(m2)
+    manifest = {"answer_codes": [c for c in "ABCDE"], "sys_prefix": sys_pre, "user_mid": user_mid,
+                "assistant_suffix": asuf}
+    fast = V.load_tokenizer(ckpt)
+    q = {"type": "choice", "instructions": "Which frame is the best highlight?",
+         "criteria": {"A": "frame 1", "B": "frame 2", "C": "frame 3"}}
+    plain, last_plain, _ = V.prepare(fast, manifest, {"clip": "x.mp4"}, q)
+    ids, last, text = V.prepare(fast, manifest, {"clip": "x.mp4"}, q, n_visual=[49, 49, 49])
+    pad, start, end = (V.image_token_id(fast), tk.convert_tokens_to_ids("<|vision_start|>"),
+                       tk.convert_tokens_to_ids("<|vision_end|>"))
+    assert len(ids) == len(plain) + 3 * 51, (len(ids), len(plain))   # 51 tokens per image
+    runs = [i for i, t in enumerate(ids) if t == pad]
+    assert len(runs) == 147
+    assert runs[48] == runs[0] + 48                                # one contiguous run per frame
+    assert ids[runs[0] - 1] == start and ids[runs[48] + 1] == end    # wrapped
+    assert ids[runs[49] - 1] == start                               # the next frame's run follows
+    assert last == [i + 153 for i in last_plain]                    # the options moved, in step
+    assert ids[-8:] == plain[-8:]                                   # ... and are untouched
     """A prompt whose image tokens carry their own (t, h, w) through the lowering's rotary override:
     the golden model's final rows against the transformers reference given the same position ids,
     and clearly closer to it than the same program run with the plain table."""
