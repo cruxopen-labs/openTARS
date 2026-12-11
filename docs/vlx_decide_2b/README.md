@@ -1,0 +1,115 @@
+# VLX-Decide-1.0-2B on the KV260 (results)
+
+[VLX-Decide-1.0-2B](https://huggingface.co/omlab/VLX-Decide-1.0-2B) is a *decision* model: it reads a
+JSON state and one question about it and answers with an option code, a yes/no probability or a score.
+The backbone is Qwen3.5-2B (24 layers: 18 Gated DeltaNet + 6 gated full attention, H 2048, MLP 6144,
+GQA 8/2 with head 256), its full attention is **noncausal**, and it has **no LM head** — a code
+readout `[255, 2048]` scores the answer letters and a 256-wide pointer readout matches the last token
+against each option's last token.
+
+This directory holds the plan and status ([TODO.md](TODO.md)) and the measurements:
+
+| File | What it is |
+|---|---|
+| [step1_reference.json](step1_reference.json) | the official runtime on CPU (FP32 and bf16) for the three sample questions: prompt, ids, option last positions, code/pointer/combined logits, probabilities, answer |
+| [step2_golden_readout.json](step2_golden_readout.json) | the same questions through the golden model (the descriptors the board runs), after the readout moved to the host |
+| [step4_accuracy.json](step4_accuracy.json) | 240 questions: FP32 vs W8A8 (KL, agreement, ECE) plus the real golden model on the first 12 |
+
+## What runs where
+
+The prompt is one pass over all 24 layers (no decode, no KV cache beyond the pass); the host then does
+the readout in numpy. On the board:
+
+```
+sudo ./run.sh vlx2b selftest                  # image (5 s) + the three sample questions, bit for bit
+sudo ./run.sh vlx2b decide --json request.json  # a whole request: state + any number of questions
+```
+
+`tools/export_kv260.py --ckpt <ckpt> --noncausal --T 320 --out deploy/kv260/data_vlx2b` writes:
+`image.bin` (1457 MiB, `mem_bytes` 1458 MiB), `queues_rec.bin` (one DeltaNet recurrence table per LA
+layer, 33.8 MiB), `queues_p.bin` (one body per prompt length up to 320, 21.3 MiB), `readout.npz`
+(code + pointer readout and the temperature) and `expected.json` (`--vlx-selftest`). The runtime splices
+the P-token prefix of each table into the P body; all 320 lengths assemble byte-identically to a
+direct single pass.
+
+## Board results (2026-12-11, v4.0 bitstream, 100 MHz)
+
+`selftest`: image loads in 5 s, every final-norm row of the three sample questions comes back bit for
+bit, the readout logits agree within 5e-6 (host FP32 matmul rounding) and the answers are identical.
+
+| Question | Prompt | Descriptors | Cycles | Time |
+|---|---|---|---|---|
+| score, 3 levels | 111 | 192k | 1.15 G | 11.6 s |
+| noul | 113 | 196k | 1.18 G | 11.9 s |
+| choice, 3 options | 122 | 212k | 1.27 G | 12.8 s |
+| choice, 18 options | 241 | 444k | 2.56 G | 25.9 s |
+
+The answers are the model's own: route `billing` at p 0.9974 (confidence 0.9817), P(urgent) 0.16745,
+severity score 1.2124 — the golden model's numbers exactly.
+
+## Accuracy of W8A8 against FP32
+
+The benchmarks ship no data, so `tools/vlx_accuracy.py generate --n 240 --seed 20261211` builds a
+seeded set from the official contract (104 choice questions with 2..20 options, 68 noul, 68 score with
+3..5 levels, 122..273 tokens per prompt) and `evaluate` runs the FP32 reference, the W8A8 fake-quant
+reference and the real golden model (first 12):
+
+| | Questions | Same answer as FP32 | KL mean / max | Max logit gap |
+|---|---|---|---|---|
+| choice (6.8 options average) | 104 | 97.1% | 0.0091 / 0.093 | 1.31 |
+| noul | 68 | 92.7% | 0.0086 / 0.054 | 0.79 |
+| score (3..5 levels) | 68 | 97.1% | 0.0077 / 0.041 | 0.78 |
+| all | 240 | **95.8%** | 0.0086 / 0.093 | 1.31 |
+
+The numbers move with the answer: P(true) off by 0.040 on average, a score by 0.062 of its 0..10
+scale (worst 0.33). ECE (max probability against keeping FP32's answer) is 0.14 / 0.15 / 0.39 — score
+levels are confident near-ties. The golden model keeps the W8A8 reference's answer on all 12 replayed
+questions and FP32's on 11.
+
+## RTL
+
+- small config, P = 5 and P = 24: the verilated core writes the golden model's bytes, all 7079
+  descriptors of the P = 24 pass included (`test_noncausal_pass_on_the_rtl`, ~443 s).
+- the real 2B's first four layers at P = 16 on the board's image: **every DDR byte equals the golden
+  model's** (259 MB, 300 M cycles, 66 min of Verilator at ~76 k cycles/s;
+  `TM_SLOW_RTL=1 TM_VLX_LAYERS=4 pytest -k real_2b`). All 24 layers would be ~1.8 G cycles (~6.6 h).
+  The testbench drives a single core (16 MACs/cycle); the board's 4-row GEMV passes make it ~32x
+  faster for the same work.
+
+## Vision (host only)
+
+The tower is the chat models' Qwen3.5 ViT with the 2B's numbers (24 blocks, 1024 wide, 16 heads x 64,
+MLP 4096, 2x2 merger to 2048): a 256x256 image is one 16x16 grid, 256 patches and **64 visual tokens**
+in a 344 MiB program of 2360 descriptors. Its tokens match the W8A8 emulation of the transformers
+tower to the emulation's own sensitivity floor. On the board the 0.8B tower does the same 256 patches
+in 289 M cycles; the 2B's ~82 G MACs are 3.4x that, so ~10 s.
+
+M-RoPE for image tokens is `qwen_ref.mrope_table` (Qwen3.5's interleaved axis layout: H takes
+frequencies 1, 4, 7, ... and W 2, 5, 8, ... of the 32 pairs at rot = 64) fed through
+`QwenLowering.chunk(..., rope=table)`; checked against `Qwen3_5TextRotaryEmbedding` and end to end
+against the reference. An image *request* on the board is not wired up: the export ships one prompt
+body per length with text positions, so an image request needs its queue built on the board.
+
+## Reproduce
+
+```
+PY=python; export PYTHONPATH=$PWD LD_LIBRARY_PATH=$HOME/miniforge3/envs/tars/lib
+$PY -m pytest tests/test_vlx_decide.py tests/test_vlx_readout.py -q     # 61 tests, no board needed
+$PY -m pytest tests/test_vlx_decide.py -q -k pass_on_the_rtl            # + Verilator, ~35 min
+$PY tools/vlx_accuracy.py generate --n 240 --seed 20261211 --out /tmp/q.json
+$PY tools/vlx_accuracy.py evaluate --questions /tmp/q.json --golden 12 \
+    --out docs/vlx_decide_2b/step4_accuracy.json                        # ~3 h
+```
+
+## License
+
+The checkpoint is under the **OmAI Model License v1.0** (see the checkpoint's `LICENSE` and `NOTICE`),
+not this repository's license; none of its weights are in this repository. Everything here is code
+that reads a checkpoint you download yourself.
+
+## Not done
+
+- W4A16 for this model: the 2B's activations/weights need more than the W4 path offers today, and the
+  W4 bitstream is not published (see `docs/gemma4_w4/`).
+- An image request end to end on the board (queue built per request, or a second export).
+- Longer prompts than T = 320, and batching several prompts in one queue.

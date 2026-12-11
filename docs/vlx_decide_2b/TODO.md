@@ -160,4 +160,8 @@ would have to build its queue on the board (numpy there, no `tars_mini`) or expo
 
 ## Step 8: documentation
 
-- [ ] README: a Tested models row, a link to this directory; results in `docs/vlx_decide_2b/README.md`
+- [x] README: a Tested models row, a link to this directory; results in `docs/vlx_decide_2b/README.md`
+
+The main README gained a Tested-models row (no decode: one noncausal pass per question), a vision
+paragraph and links; [README.md](README.md) here has the results, the file inventory, the reproduce
+commands and what is left out (W4A16, an image request on the board, T > 320, batching).

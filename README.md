@@ -15,7 +15,7 @@ has optional speculative decoding with its MTP head (same tokens, bit for bit; s
 
 ## Tested models
 
-All three run on the same bitstream; only the exported model data differs. Measured on the
+All of them run on the same bitstream; only the exported model data differs. Measured on the
 board, 100 MHz core clock, greedy decoding, every step's logits bit-exact against the golden model
 (`run.sh <model> selftest`).
 
@@ -26,6 +26,11 @@ board, 100 MHz core clock, greedy decoding, every step's logits bit-exact agains
 | [Gemma 3 1B](https://huggingface.co/google/gemma-3-1b-it) (it) | 26 attention (GQA 4/1, head 256, QK-norm; local / global RoPE 5:1), GeGLU | 1008 MiB | 9.4 M cycles = **0.09 s/token** | 0.68 s for 17 tokens = 0.040 s/token | 2.0 s (28 positions) |
 | [Gemma 4 E2B](https://huggingface.co/google/gemma-4-E2B-it) (it, W8A8, T=512) | 35: (4 sliding + 1 full attention) x 7, GQA 8/1, head 256/512, per-layer embeddings, double-wide MLP | 1.9 GiB | TBD | TBD | TBD |
 | [Gemma 4 E2B](https://huggingface.co/google/gemma-4-E2B-it) (it, W4A16, T=512) | same, 4-bit weights (groups of 128, FP16 scales) | 1.21 GiB | not yet on the board (area, see [docs](docs/gemma4_w4/README.md)) | - | - |
+| [VLX-Decide-1.0-2B](https://huggingface.co/omlab/VLX-Decide-1.0-2B) (a decision model, not a chat one) | 24: 18 Gated DeltaNet + 6 gated full attention, H 2048, no LM head | 1457 MiB | no decode: one question is one noncausal pass (11.6 s for 111 tokens) | - | - |
+
+VLX-Decide does not chat: it answers one question about a JSON state (an option code, a yes/no
+probability or a score), so a question costs one pass over its prompt instead of a generation. Its
+section below has the numbers, the accuracy of W8A8 against FP32 and the board commands.
 
 Decode slows as the context grows, because attention reads every earlier key and value. Measured on
 the board (`sw/ctx_bench.py`), in M cycles per token (1 M = 10 ms):
@@ -41,7 +46,7 @@ runs token by token; Qwen3's attention takes a chunk at once.
 Export a model with `tools/export_kv260.py --ckpt <checkpoint> --out deploy/kv260/data_<name>` (the
 checkpoint's `model_type` picks the lowering; `--wbits 4` selects W4A16). On the board, the first
 argument of `run.sh` picks the model:
-`sudo ./run.sh [qwen3.5|qwen3.5-mtp|qwen3|gemma3|gemma4|gemma4-w4] [chat|selftest|quick|profile|...]`
+`sudo ./run.sh [qwen3.5|qwen3.5-mtp|qwen3|gemma3|gemma4|gemma4-w4|vlx2b] [chat|selftest|quick|profile|...]`
 (default: Qwen3.5-0.8B, chat).
 
 ## Gemma 3 1B
@@ -241,7 +246,9 @@ needs M-RoPE: `qwen_ref.mrope_table` builds the cos|sin table with Qwen3.5's int
 (1e-5) and end to end, where the golden model lands within 1e-3 of the reference while the plain table
 is 0.24% off. A text prompt's table is bit-identical to the plain one, so the board's export is
 unchanged. An image *request* on the board still needs its queue built on the board (the export ships
-one body per prompt length with text positions), which is the next step.
+one body per prompt length with text positions), which is the next step. All the numbers, the file
+inventory and the reproduce commands are in
+[docs/vlx_decide_2b/README.md](docs/vlx_decide_2b/README.md).
 
 ## Version history
 
@@ -337,7 +344,7 @@ To try it: `python tools/export_kv260.py --mtp --out deploy/kv260/data_mtp`, the
 | `docs/tars_kv260_history.html` | the project log: ASIC start, FPGA port, every version, lessons (Chinese) |
 | `docs/gemma3_1b/`, `docs/gemma4_w4/`, `docs/fp16_state_v34/`, `docs/profiling_v33/` | reports with the board logs (Chinese) |
 | `docs/qwen_vit/` | the vision tower: interface, lowering, cost, the KV260 profile, the measurements on the board |
-| `docs/vlx_decide_2b/` | VLX-Decide-1.0-2B: the plan and status, the official runtime's FP32 reference (`step1_reference.json`), the golden readout of the sample questions (`step2_golden_readout.json`) and the 240-question W8A8/FP32/golden run (`step4_accuracy.json`) |
+| `docs/vlx_decide_2b/` | VLX-Decide-1.0-2B: the results ([README](docs/vlx_decide_2b/README.md)) and the plan/status (`TODO.md`), the official runtime's FP32 reference (`step1_reference.json`), the golden readout of the sample questions (`step2_golden_readout.json`) and the 240-question W8A8/FP32/golden run (`step4_accuracy.json`) |
 
 Quick start on the board: export the model data on a PC (`python tools/export_kv260.py --ckpt <Qwen3.5-0.8B>`),
 copy `deploy/kv260/` to the KV260, then `sudo ./setup.sh && sudo ./run.sh`. For an image, also export the
