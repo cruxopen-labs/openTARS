@@ -131,6 +131,33 @@ the last bit: the three selftest questions differ by up to 0.44 in logits and th
 board against the golden descriptor model, and the M-RoPE positions and rows against the upstream
 implementations.
 
+### The whole thing on one PC (`tools/demo_highlight.py`)
+
+No bitstream, no root: the tower is the same descriptor program (`VisionLowering`, i.e. what the core
+executes) and the text pass is the reference, so the demo shows the pipeline end to end while it runs
+in minutes rather than seconds.
+
+    python tools/demo_highlight.py --data deploy/kv260/data_vlx2b --meta deploy/kv260/data_vit2b
+
+Measured (2026-12-12, this machine, the demo's own 12-frame synthetic clip):
+
+```
+== 1. the clip -> 224x224 rgb24 frames        candidates [1, 6, 10]
+== 2. the vision tower ...
+   3 frames in 284.9 s ((49, 2048) each)        # ~95 s a frame in numpy; the core: 5.69 s
+== 3. the request: 3 options (1.0 / 6.0 / 10.0 seconds)
+== 4. the text pass on the FP32+int8 reference
+   298 tokens, 172 positions in 26.8 s          # the core: 33.4 s
+   A: the frame at 1.0 seconds   logit +2.9595
+   B: the frame at 6.0 seconds   logit +2.8917
+   C: the frame at 10.0 seconds  logit +2.0788
+   decoder decides: A (choice)
+== done in 316 s
+```
+
+`--exact` runs the text pass on the golden descriptor model instead (the numbers the board prints,
+~20 min for ~300 tokens); `--clip clip.mp4` takes frames out of a real video with ffmpeg.
+
 ## Reproduce
 
 ```

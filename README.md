@@ -264,9 +264,11 @@ frames of a clip in one choice question run as **307 tokens in 34.5 s** (3.29 G 
 board's logits are **identical to the golden descriptor model's**; with the tower that is **51 s per
 clip**. `tools/vlx_image_request.py` builds the request and the reference answer and compares the two.
 The int8 pass and the FP32+int8-emulation reference agree on the decision but differ by up to ~0.4 in
-logits on text prompts too, so that gap is the int8 path's spread, not the images'. All the numbers,
-the file inventory and the reproduce commands are in
-[docs/vlx_decide_2b/README.md](docs/vlx_decide_2b/README.md).
+logits on text prompts too, so that gap is the int8 path's spread, not the images'.
+`tools/demo_highlight.py` runs the same pipeline end to end on a PC (the tower is the descriptor
+program the core executes, the text pass the reference): a 12-frame synthetic clip, three candidates,
+**316 s** and the decision, with no bitstream or root needed. All the numbers, the file inventory and
+the reproduce commands are in [docs/vlx_decide_2b/README.md](docs/vlx_decide_2b/README.md).
 
 ## Version history
 

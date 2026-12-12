@@ -227,3 +227,7 @@ no deviation of its own, the gap is the pre-existing int8-path spread.
 
 Still out: an audio/caption path (decided against), a resident daemon, and a queue for a clip's frames
 in one pass (T = 320 leaves room for 3 frames, 4 would need T >= 368).
+
+- [x] `tools/demo_highlight.py`: the same pipeline on a PC, no board (`--exact` for the descriptor
+      model): a synthetic 12-frame clip, three candidates, 316 s end to end, decision A. It is how the
+      stages are shown before the board is involved.
