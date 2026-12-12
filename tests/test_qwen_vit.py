@@ -17,7 +17,7 @@ from tars_mini.golden import Machine
 VIT_SMALL = dict(depth=2, hidden_size=64, intermediate_size=256, num_heads=2, patch_size=4,
                  spatial_merge_size=2, temporal_patch_size=2, out_hidden_size=48,
                  num_position_embeddings=36)
-CKPT = "<home>/models/Qwen3.5-0.8B"
+CKPT = str(Path.home() / "models" / "Qwen3.5-0.8B")
 needs_ckpt = pytest.mark.skipif(not Path(CKPT).exists(), reason="needs the 0.8B checkpoint")
 
 

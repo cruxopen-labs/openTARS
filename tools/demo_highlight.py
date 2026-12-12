@@ -84,7 +84,7 @@ def main(argv=None) -> int:
                     help="the text export (manifest.json, embed_bf16.bin, readout.npz, queues_*)")
     ap.add_argument("--meta", default=str(ROOT / "deploy/kv260/data_vit2b"),
                     help="the vision tower's export (program.bin, meta.json)")
-    ap.add_argument("--ckpt", default="<home>/models/VLX-Decide-1.0-2B")
+    ap.add_argument("--ckpt", default=str(Path.home() / "models" / "VLX-Decide-1.0-2B"))
     ap.add_argument("--work", default=str(ROOT / "build/demo_highlight"))
     ap.add_argument("--clip", default=None, help="a video file (needs ffmpeg)")
     ap.add_argument("--raw", default=None, help="an existing raw rgb24 stream")

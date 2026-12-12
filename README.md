@@ -383,6 +383,8 @@ copy `deploy/kv260/` to the KV260, then `sudo ./setup.sh && sudo ./run.sh`. For 
 vision program (`python tools/prep_vision_kv260.py --ckpt <...> --image <...> --out build/data_vit`), copy
 `build/data_vit` next to `data/`, and run `sudo ./run.sh vit --question "..."`. Other models' exports go
 next to `data/` (`data_qwen3/`, `data_gemma3/`, ...) and are chosen with `sudo ./run.sh <model>`.
+The tools' `--ckpt` defaults resolve under `~/models/<model>` (override with the flag): the repository
+holds no machine-specific paths, usernames or board addresses.
 
 License: [Apache-2.0](LICENSE).
 

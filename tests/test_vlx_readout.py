@@ -18,7 +18,7 @@ sys.path.insert(0, str(ROOT / "deploy/kv260/sw"))
 
 import vlx_decide as V  # noqa: E402
 
-CKPT = Path("<home>/models/VLX-Decide-1.0-2B")
+CKPT = Path.home() / "models" / "VLX-Decide-1.0-2B"
 REF = ROOT / "docs/vlx_decide_2b/step1_reference.json"
 
 CHOICE = {"type": "choice", "instructions": "Select the right support queue.",

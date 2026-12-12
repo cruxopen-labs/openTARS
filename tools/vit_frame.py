@@ -80,7 +80,7 @@ def resize_bicubic(img: np.ndarray, size: int) -> np.ndarray:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--ckpt", default="<home>/models/VLX-Decide-1.0-2B")
+    ap.add_argument("--ckpt", default=str(Path.home() / "models" / "VLX-Decide-1.0-2B"))
     ap.add_argument("--meta", required=True, help="the export's directory (meta.json)")
     ap.add_argument("--raw", default=None, help="ffmpeg raw RGB stream (rgb24)")
     ap.add_argument("--image", default=None, help="one picture file (bicubic-resized)")

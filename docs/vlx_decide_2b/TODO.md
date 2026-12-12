@@ -7,7 +7,7 @@ each option). Target: W8A8 on the v4.0 bitstream (W4A16 does not fit on the devi
 
 ## Step 0: board check (done 2026-12-10)
 
-- [x] ssh: Windows ssh.exe -> <user>@<board IP> (WSL cannot reach <board subnet>)
+- [x] ssh: Windows ssh.exe -> <user>@<board IP> (WSL cannot reach the board subnet)
 - [x] Memory: MemTotal 3.82 GiB, MemAvailable 3.28 GiB, cma=1000M; hugepages allocated at run time
 - [x] Firmware hash matches the repo's v4.0 (82915d78...)
 - [x] Disk: freed old dirs + data_gemma4 -> 16 GB free on `/dev/mmcblk1p2`

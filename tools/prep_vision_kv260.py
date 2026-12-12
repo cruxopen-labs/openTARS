@@ -63,7 +63,7 @@ def load_image(path: str | Path, cfg, pre: dict) -> tuple[np.ndarray, tuple[int,
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--ckpt", default="<home>/models/Qwen3.5-0.8B")
+    ap.add_argument("--ckpt", default=str(Path.home() / "models" / "Qwen3.5-0.8B"))
     ap.add_argument("--image", default=None, help="bake this image into the program (one-program-per-image)")
     ap.add_argument("--patches-max", type=int, default=None,
                     help="with no --image: export a program any image of this patch count can use")

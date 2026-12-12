@@ -93,7 +93,7 @@ def golden(ckpt: Path, data: Path, frames, request, grids=None, fake_quant: bool
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--ckpt", default="<home>/models/VLX-Decide-1.0-2B")
+    ap.add_argument("--ckpt", default=str(Path.home() / "models" / "VLX-Decide-1.0-2B"))
     ap.add_argument("--data", default=str(ROOT / "deploy/kv260/data_vlx2b"))
     ap.add_argument("--request", required=True, help="{state, question} in the official format")
     ap.add_argument("--frames", default=None, help="comma-separated vision-token .npy files")

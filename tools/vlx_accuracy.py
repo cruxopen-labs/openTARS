@@ -347,7 +347,7 @@ def main() -> int:
     e = sub.add_parser("evaluate")
     e.add_argument("--questions", default="/tmp/vlx_questions.json")
     e.add_argument("--out", default=str(ROOT / "docs/vlx_decide_2b/step4_accuracy.json"))
-    e.add_argument("--ckpt", default="<home>/models/VLX-Decide-1.0-2B")
+    e.add_argument("--ckpt", default=str(Path.home() / "models" / "VLX-Decide-1.0-2B"))
     e.add_argument("--work", default="/tmp/vlx_accuracy_work")
     e.add_argument("--limit", type=int, default=0)
     e.add_argument("--max-tokens", type=int, default=320)

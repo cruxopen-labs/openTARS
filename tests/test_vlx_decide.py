@@ -303,7 +303,7 @@ def test_the_runtime_expands_one_image_token_per_frame():
     """`prepare(n_visual=...)` is the processor's `replace_image_token` on ids: one `<|image_pad|>` per
     image in the template becomes that frame's 49 tokens, after `<|vision_start|>`, and the option rows
     stay where they were (they follow the images)."""
-    ckpt = Path("<home>/models/VLX-Decide-1.0-2B")
+    ckpt = Path.home() / "models" / "VLX-Decide-1.0-2B"
     if not (ckpt / "tokenizer.json").is_file():
         pytest.skip("no VLX-Decide-1.0-2B checkpoint")
     import sys
@@ -414,7 +414,7 @@ def test_noncausal_pass_on_the_rtl(P):
     assert r.cycles > 0
 
 
-CKPT_2B = Path("<home>/models/VLX-Decide-1.0-2B")
+CKPT_2B = Path.home() / "models" / "VLX-Decide-1.0-2B"
 SLOW = os.environ.get("TM_SLOW_RTL") == "1"
 
 

@@ -307,8 +307,8 @@ answer     = argmax softmax(total over the n options)
 ## 10. 复现
 
 ```bash
-export LD_LIBRARY_PATH=<home>/miniforge3/envs/tars/lib PYTHONPATH=$PWD
-PY=<home>/miniforge3/envs/tars/bin/python
+export LD_LIBRARY_PATH=$HOME/miniforge3/envs/tars/lib PYTHONPATH=$PWD
+PY=$HOME/miniforge3/envs/tars/bin/python
 
 # 一次性导出（第 3 节），然后：
 # A. 开发机上完整演示（无需位流 / 无需 root，约 5 分钟）

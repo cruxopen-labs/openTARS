@@ -25,7 +25,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-ROOT = Path("<home>/01_Github/01_HW/00_NPU/tars_mini_fpga")
+ROOT = Path.home() / "01_Github/01_HW/00_NPU/tars_mini_fpga"
 sys.path.insert(0, str(ROOT))
 from tars_mini import qwen_ref as Q  # noqa: E402
 import transformers.models.qwen3_5.modeling_qwen3_5 as M  # noqa: E402
