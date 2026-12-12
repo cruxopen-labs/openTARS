@@ -268,7 +268,11 @@ logits on text prompts too, so that gap is the int8 path's spread, not the image
 `tools/demo_highlight.py` runs the same pipeline end to end on a PC (the tower is the descriptor
 program the core executes, the text pass the reference): a 12-frame synthetic clip, three candidates,
 **316 s** and the decision, with no bitstream or root needed. All the numbers, the file inventory and
-the reproduce commands are in [docs/vlx_decide_2b/README.md](docs/vlx_decide_2b/README.md).
+the reproduce commands are in [docs/vlx_decide_2b/README.md](docs/vlx_decide_2b/README.md); the whole
+chain step by step — which machine, which precision, and where each shape comes from (196 = 14×14
+patches, 1536 = 3 × 2 × 16 × 16, 49 = 7×7 after the 2×2 merger, 2048 = the backbone's width, the 2 MB
+blob, `P = P0 + 51N` tokens against `P - 42N` positions) — is in
+[docs/vlx_decide_2b/pipeline.md](docs/vlx_decide_2b/pipeline.md) (Chinese).
 
 ## Version history
 
@@ -364,7 +368,7 @@ To try it: `python tools/export_kv260.py --mtp --out deploy/kv260/data_mtp`, the
 | `docs/tars_kv260_history.html` | the project log: ASIC start, FPGA port, every version, lessons (Chinese) |
 | `docs/gemma3_1b/`, `docs/gemma4_w4/`, `docs/fp16_state_v34/`, `docs/profiling_v33/` | reports with the board logs (Chinese) |
 | `docs/qwen_vit/` | the vision tower: interface, lowering, cost, the KV260 profile, the measurements on the board |
-| `docs/vlx_decide_2b/` | VLX-Decide-1.0-2B: the results ([README](docs/vlx_decide_2b/README.md)) and the plan/status (`TODO.md`), the official runtime's FP32 reference (`step1_reference.json`), the golden readout of the sample questions (`step2_golden_readout.json`) and the 240-question W8A8/FP32/golden run (`step4_accuracy.json`) |
+| `docs/vlx_decide_2b/` | VLX-Decide-1.0-2B: the results ([README](docs/vlx_decide_2b/README.md)), the end-to-end walkthrough with every shape's derivation ([pipeline](docs/vlx_decide_2b/pipeline.md), Chinese) and the plan/status (`TODO.md`), the official runtime's FP32 reference (`step1_reference.json`), the golden readout of the sample questions (`step2_golden_readout.json`) and the 240-question W8A8/FP32/golden run (`step4_accuracy.json`) |
 
 Quick start on the board: export the model data on a PC (`python tools/export_kv260.py --ckpt <Qwen3.5-0.8B>`),
 copy `deploy/kv260/` to the KV260, then `sudo ./setup.sh && sudo ./run.sh`. For an image, also export the

@@ -11,6 +11,7 @@ This directory holds the plan and status ([TODO.md](TODO.md)) and the measuremen
 
 | File | What it is |
 |---|---|
+| [pipeline.md](pipeline.md) | the whole chain end to end (Chinese): the three execution bodies, the precision of each stage, where every shape comes from (196 = 14×14 patches, 1536 = 3 × 2 × 16 × 16, 49 = 7×7 after the 2×2 merger, 2048 = the backbone's width, the 2 MB blob, `P = P0 + 51N` tokens against `P − 42N` positions), the timings, and the commands |
 | [step1_reference.json](step1_reference.json) | the official runtime on CPU (FP32 and bf16) for the three sample questions: prompt, ids, option last positions, code/pointer/combined logits, probabilities, answer |
 | [step2_golden_readout.json](step2_golden_readout.json) | the same questions through the golden model (the descriptors the board runs), after the readout moved to the host |
 | [step4_accuracy.json](step4_accuracy.json) | 240 questions: FP32 vs W8A8 (KL, agreement, ECE) plus the real golden model on the first 12 |
@@ -129,7 +130,8 @@ The int8 pass and the FP32+int8-emulation reference (`run_reference`) agree on t
 the last bit: the three selftest questions differ by up to 0.44 in logits and the image request by
 0.32, i.e. the same spread, so the image path adds no deviation of its own. What *is* bit-exact is the
 board against the golden descriptor model, and the M-RoPE positions and rows against the upstream
-implementations.
+implementations. The step-by-step walkthrough — which machine does what at which precision, where each
+shape comes from, the byte budget — is in [pipeline.md](pipeline.md) (Chinese).
 
 ### The whole thing on one PC (`tools/demo_highlight.py`)
 
