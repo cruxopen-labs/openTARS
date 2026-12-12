@@ -11,6 +11,12 @@ in BRAM) and a W4A16 GEMV path (4-bit weights in groups of 128 with FP16 scales,
 activations), which runs Gemma 4 E2B from a 1.21 GiB image instead of 1.9 GiB. Qwen3.5-0.8B also
 has optional speculative decoding with its MTP head (same tokens, bit for bit; see below).
 
+**Release V4.1** (2026-12-12, same v4.0 bitstream) adds **VLX-Decide-1.0-2B**, a decision model, and
+with it the board's first image path: its 2B vision tower runs on the board for any frame and a clip's
+frames go into one question — three 224² candidates cost **5.69 s a frame + 34.5 s**, one decision,
+and the same pipeline runs on a PC in 316 s. Numbers, limits and commands:
+[v4.1 release notes](docs/v4_1.md).
+
 **Demo:** Qwen3.5-0.8B chatting on the KV260 (above; full video: [demo/Qwen3.5-0.8B-Demo.mp4](demo/Qwen3.5-0.8B-Demo.mp4)).
 
 ## Tested models
@@ -309,6 +315,7 @@ Model and software milestones on these bitstreams:
 | 2026-11-08 | Gemma 3 1B (gemma-3-1b-it): lowering, export, BOS and chat template in the runtime, no RTL change |
 | 2026-11-08 | `run.sh` takes the model as its first argument; operator profiler (`run.sh profile`) |
 | 2026-11-14 | Gemma 4 E2B (gemma-4-E2B-it): W8A8 on the 4 GB v4.0 bitstream, W4A16 export and `tm_w4` RTL |
+| 2026-12-12 | **Release V4.1** — VLX-Decide-1.0-2B as a noncausal decision pass, 3-axis positions, the 2B vision tower on the board for any frame, image requests end to end (frames of a clip → one answer) and a PC-only demo. Same v4.0 bitstream, no RTL change; [release notes](docs/v4_1.md) |
 
 Experimental firmware and results are archived under `~/tars/firmware_v33_profile/`,
 `~/tars/firmware_v34/` and `~/tars/results/`; the linked reports use this consolidated layout.
@@ -366,6 +373,7 @@ To try it: `python tools/export_kv260.py --mtp --out deploy/kv260/data_mtp`, the
 | `tools/export_kv260.py` | builds the board's model image from the Hugging Face checkpoint (not in git: ~1.5 GB) |
 | `tools/prep_vision_kv260.py` | builds the board's vision program for one image (118 MiB: weights, buffers, the image's patches and tables) and the golden tokens to compare against |
 | `docs/tars_kv260_history.html` | the project log: ASIC start, FPGA port, every version, lessons (Chinese) |
+| [`docs/v4_1.md`](docs/v4_1.md) | release V4.1 notes: VLX-Decide-1.0-2B and the image path, the measured numbers, shapes and bytes, the commands, compatibility, known limits |
 | `docs/gemma3_1b/`, `docs/gemma4_w4/`, `docs/fp16_state_v34/`, `docs/profiling_v33/` | reports with the board logs (Chinese) |
 | `docs/qwen_vit/` | the vision tower: interface, lowering, cost, the KV260 profile, the measurements on the board |
 | `docs/vlx_decide_2b/` | VLX-Decide-1.0-2B: the results ([README](docs/vlx_decide_2b/README.md)), the end-to-end walkthrough with every shape's derivation ([pipeline](docs/vlx_decide_2b/pipeline.md), Chinese) and the plan/status (`TODO.md`), the official runtime's FP32 reference (`step1_reference.json`), the golden readout of the sample questions (`step2_golden_readout.json`) and the 240-question W8A8/FP32/golden run (`step4_accuracy.json`) |
